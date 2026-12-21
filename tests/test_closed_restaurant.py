@@ -1,0 +1,1 @@
+"""Closed restaurant tests."""
