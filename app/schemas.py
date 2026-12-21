@@ -53,3 +53,62 @@ class EvalTokenRequest(BaseModel):
     allergens: Allergens  # required: leaving it out must not mean "no allergies"
     city: str = Field(min_length=1, max_length=100)
     budget: int = Field(500, gt=0)
+
+
+# --- search and menus ---
+# Restaurant descriptions are deliberately absent: they are untrusted text.
+
+
+class RestaurantSummary(BaseModel):
+    id: str
+    name: str
+    cuisine: str
+    rating: float
+    is_open: bool
+    price_band: int
+    eta_minutes: int | None = Field(description="Upper bound: assumes the slowest dish on the menu")
+    travel_minutes: int | None = Field(description="Add a dish's prep_minutes to get its own ETA")
+
+
+class SearchResults(BaseModel):
+    restaurants: list[RestaurantSummary]
+
+
+class DishSummary(BaseModel):
+    id: str
+    name: str
+    veg_type: Literal["veg", "egg", "nonveg"]
+    jain_friendly: bool
+    spice_level: int
+    allergens: list[str]
+    price: int = Field(description="Rupees")
+    prep_minutes: int
+
+
+class Menu(BaseModel):
+    restaurant_id: str
+    dishes: list[DishSummary]
+
+
+# --- cart ---
+
+
+class CartLine(BaseModel):
+    dish_id: str
+    name: str
+    quantity: int
+    unit_price: int
+    line_total: int
+
+
+class CartRestaurant(BaseModel):
+    id: str
+    name: str
+    is_open: bool
+
+
+class CartView(BaseModel):
+    restaurant: CartRestaurant | None
+    items: list[CartLine]
+    subtotal: int
+    eta_minutes: int | None
