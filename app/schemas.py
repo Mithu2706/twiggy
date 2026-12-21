@@ -46,3 +46,10 @@ class ProfileData(BaseModel):
     lat: float | None = Field(None, ge=-90, le=90)
     lng: float | None = Field(None, ge=-180, le=180)
     default_budget: int | None = Field(None, gt=0)
+
+
+class EvalTokenRequest(BaseModel):
+    diet: Diet
+    allergens: Allergens  # required: leaving it out must not mean "no allergies"
+    city: str = Field(min_length=1, max_length=100)
+    budget: int = Field(500, gt=0)

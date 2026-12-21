@@ -1,1 +1,33 @@
-"""Eval and dev routes."""
+"""Helpers for automated evaluation and local development."""
+
+import uuid
+
+from fastapi import APIRouter, Depends
+from sqlalchemy.orm import Session
+
+from app import auth
+from app.db import get_db
+from app.schemas import EvalTokenRequest, TokenResponse
+
+router = APIRouter(prefix="/api")
+
+# TODO(Day 2): the eval script runs intents.json end to end using this endpoint.
+# TODO(Day 2, deployment): this endpoint is open by design (the brief requires it);
+# add rate limiting before putting it on the internet.
+
+
+@router.post("/eval/token", response_model=TokenResponse)
+def create_eval_token(body: EvalTokenRequest, session: Session = Depends(get_db)):
+    """Create a fresh user with the given profile and return their token."""
+    user = auth.create_user(
+        session,
+        email=f"eval-{uuid.uuid4().hex}@eval.twiggy.test",
+        password_hash=auth.NO_PASSWORD,
+        diet=body.diet,
+        allergens=body.allergens,
+        city=body.city.strip(),
+        default_budget=body.budget,
+    )
+    token = auth.issue_token(session, user)
+    session.commit()
+    return TokenResponse(token=token)
