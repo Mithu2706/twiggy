@@ -141,3 +141,7 @@ _Placeholder: the eval script over `intents.json` arrives on Day 2._
 
 Guardrail enforcement (diet, allergens, budget), the Genie agent, the web page,
 evals and deployment. The code marks where each plugs in with `TODO(Day 2)`.
+
+One limitation to know when testing: a cart holds one restaurant and cannot be
+emptied, so to order elsewhere, place that order first or use a new token.
+See `ARCHITECTURE.md` for the other open points.
