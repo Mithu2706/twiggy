@@ -129,3 +129,21 @@ class OrderPreview(BaseModel):
 class OrderPlaced(BaseModel):
     order_id: int
     status: str
+
+
+class OrderEventOut(BaseModel):
+    status: str
+    at: datetime
+
+
+class OrderTracking(BaseModel):
+    order_id: int
+    status: str
+    total: int
+    eta_minutes: int
+    events: list[OrderEventOut]
+
+
+class OrderCancelled(BaseModel):
+    order_id: int
+    status: str

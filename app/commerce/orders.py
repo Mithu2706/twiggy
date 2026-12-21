@@ -6,11 +6,12 @@ PLACED or ACCEPTED -> CANCELLED
 There is no real kitchen: tick() moves an order one step forward.
 """
 
-from sqlalchemy import update
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from app.commerce import CommerceError, NotFoundError
-from app.models import Order, OrderEvent, OrderStatus, utcnow
+from app.models import Order, OrderEvent, OrderStatus, User, utcnow
+from app.schemas import OrderCancelled, OrderEventOut, OrderTracking
 
 # The step tick() takes from each status.
 NEXT_STATUS = {
@@ -63,6 +64,39 @@ def transition(session: Session, order: Order, new_status: OrderStatus) -> None:
     if moved.rowcount != 1:
         raise CommerceError("The order changed while updating. Try again.")
     session.add(OrderEvent(order_id=order.id, status=new_status, at=now))
+
+
+def get_own_order(session: Session, user: User, order_id: int) -> Order:
+    """Someone else's order looks exactly like a missing one."""
+    order = session.get(Order, order_id)
+    if order is None or order.user_id != user.id:
+        raise NotFoundError("Order not found")
+    return order
+
+
+def track_order(session: Session, user: User, order_id: int) -> OrderTracking:
+    order = get_own_order(session, user, order_id)
+    events = session.scalars(
+        select(OrderEvent).where(OrderEvent.order_id == order.id).order_by(OrderEvent.id)
+    )
+    return OrderTracking(
+        order_id=order.id,
+        status=order.status,
+        total=order.total,
+        eta_minutes=order.eta_minutes,
+        events=[OrderEventOut(status=event.status, at=event.at) for event in events],
+    )
+
+
+def cancel_order(session: Session, user: User, order_id: int) -> OrderCancelled:
+    order = get_own_order(session, user, order_id)
+    if order.status not in CANCELLABLE:
+        raise CommerceError(
+            f"This order is {order.status}. Only PLACED or ACCEPTED orders can be cancelled."
+        )
+    transition(session, order, OrderStatus.CANCELLED)
+    session.commit()
+    return OrderCancelled(order_id=order.id, status=order.status)
 
 
 def tick(session: Session, order_id: int) -> Order:
