@@ -1,5 +1,6 @@
 """Pydantic models for request bodies, responses and MCP tool results."""
 
+from datetime import datetime
 from typing import Annotated, Literal
 
 from pydantic import AfterValidator, BaseModel, EmailStr, Field
@@ -112,3 +113,19 @@ class CartView(BaseModel):
     items: list[CartLine]
     subtotal: int
     eta_minutes: int | None
+
+
+# --- orders ---
+
+
+class OrderPreview(BaseModel):
+    confirmation_id: str = Field(description="Pass to place_order only after the user says yes")
+    total: int
+    items: list[CartLine]
+    eta_minutes: int
+    expires_at: datetime
+
+
+class OrderPlaced(BaseModel):
+    order_id: int
+    status: str
