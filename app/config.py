@@ -68,6 +68,17 @@ def llm_model() -> str | None:
     return os.getenv("LLM_MODEL") or None
 
 
+def llm_fallback_models() -> list[str]:
+    """Other models on the same provider and key, tried in order if the main one stays overloaded.
+    LLM_FALLBACK_MODELS is comma separated; empty (the default) means no fallback."""
+    names: list[str] = []
+    for name in os.getenv("LLM_FALLBACK_MODELS", "").split(","):
+        name = name.strip()
+        if name and name != llm_model() and name not in names:
+            names.append(name)
+    return names
+
+
 DEFAULT_LLM_TIMEOUT = 25.0
 
 

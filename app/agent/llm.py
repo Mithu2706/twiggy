@@ -141,10 +141,10 @@ class RetryingLLM:
     `delays` and `sleep` can be replaced so tests do not wait.
     """
 
-    def __init__(self, inner: LLM, delays: tuple[float, ...] = RETRY_DELAYS, sleep=time.sleep):
+    def __init__(self, inner: LLM, delays: tuple[float, ...] = RETRY_DELAYS, sleep=None):
         self.inner = inner
         self.delays = delays
-        self.sleep = sleep
+        self.sleep = sleep if sleep is not None else time.sleep
 
     def chat(self, messages: list[dict], tools: list[dict]) -> LLMReply:
         for retries_done, delay in enumerate((*self.delays, None)):
@@ -169,7 +169,48 @@ class RetryingLLM:
         return delay
 
 
+class FallbackLLM:
+    """Tries other models when the main one is still overloaded after its retries.
+
+    Only OVERLOADED triggers it. A rejected key, a retired model name or a rate limit would fail
+    the same way on another model, and the customer should hear the real reason. Each fallback
+    gets one attempt. If none answers, the main model's error is raised, because that is the
+    real problem; what the fallbacks said is logged.
+    """
+
+    def __init__(self, primary: LLM, fallbacks: list[tuple[str, LLM]], primary_name: str = "the main model"):
+        self.primary = primary
+        self.fallbacks = fallbacks
+        self.primary_name = primary_name
+
+    def chat(self, messages: list[dict], tools: list[dict]) -> LLMReply:
+        try:
+            return self.primary.chat(messages, tools)
+        except LLMError as error:
+            if error.kind is not ErrorClass.OVERLOADED:
+                raise
+            for name, model in self.fallbacks:
+                try:
+                    reply = model.chat(messages, tools)
+                except LLMError as fallback_error:
+                    logger.warning(
+                        "LLM fallback model=%s also failed: class=%s status=%s",
+                        name, fallback_error.kind.value, fallback_error.status or "none",
+                    )
+                    continue
+                logger.info("LLM answered by fallback model=%s because %s stayed overloaded", name, self.primary_name)
+                return reply
+            raise error
+
+
 def build_llm() -> LLM | None:
     """The model the app uses, from the environment: None if it is not configured."""
     adapter = OpenAICompatibleLLM.from_env()
-    return RetryingLLM(adapter) if adapter else None
+    if adapter is None:
+        return None
+    llm: LLM = RetryingLLM(adapter)
+    fallbacks = [
+        (name, OpenAICompatibleLLM(adapter.base_url, adapter.api_key, name, adapter.timeout))
+        for name in config.llm_fallback_models()
+    ]
+    return FallbackLLM(llm, fallbacks, primary_name=adapter.model) if fallbacks else llm
