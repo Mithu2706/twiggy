@@ -9,8 +9,8 @@ from sqlalchemy import func, select
 
 from app.agent.errors import FAILURE_MESSAGES, ErrorClass, failure_message
 from app.agent.genie import ChatState, Genie
-from app.agent.llm import LLMError
-from app.models import Order
+from app.agent.llm import LLMError, RetryingLLM
+from app.models import Cart, CartItem, CartStatus, Confirmation, Order
 from tests.conftest import OPEN_ID, make_dish
 from tests.fake_llm import FakeLLM, call, say
 
@@ -174,3 +174,97 @@ def test_when_a_preview_is_waiting_the_cart_is_shown_so_the_customer_can_still_s
     assert "Your cart has not changed and no order was placed." in text
     assert "Rs 250" in text and "Reply 'yes'" in text
     assert state.awaiting_yes and orders(session) == 0
+
+
+# ---------- a failed turn leaves the cart and the orders correct ----------
+# These go through the real retry wrapper (with no waiting): 1 attempt + 3 retries = 4 calls.
+
+
+def retrying(*steps):
+    waited = []
+    return RetryingLLM(FakeLLM(*steps), sleep=waited.append), waited
+
+
+def overloaded():
+    return raises(LLMError("HTTP 503", status=503))
+
+
+def cart_items(session):
+    """What is in the customer's open cart. An ordered cart keeps its items as history, so it is left out."""
+    session.expire_all()
+    rows = select(CartItem).join(Cart, Cart.id == CartItem.cart_id).where(Cart.status == CartStatus.OPEN)
+    return [(item.dish_id, item.quantity) for item in session.scalars(rows)]
+
+
+def confirmations(session, used: bool) -> int:
+    session.expire_all()
+    column = Confirmation.used_at.is_not(None) if used else Confirmation.used_at.is_(None)
+    return session.scalar(select(func.count()).select_from(Confirmation).where(column))
+
+
+def test_a_cart_change_survives_the_model_failing_afterwards(session, user, menu, state):
+    llm, waited = retrying(
+        call("add_to_cart", restaurant_id=OPEN_ID, dish_id=TIKKA, quantity=1),
+        overloaded(), overloaded(), overloaded(), overloaded(),  # the first try and all three retries
+    )
+
+    events = chat(llm, state, "order a paneer tikka")
+
+    assert waited == [1, 2, 4]  # it really did retry, three times
+    assert cart_items(session) == [(TIKKA, 1)]  # the item the customer asked for is in the cart
+    assert orders(session) == 0 and confirmations(session, used=True) == 0
+    assert kinds(events) == ["tool_call", "tool_result", "error", "done"]
+    assert "1 x Paneer Tikka" in events[2]["message"]  # and the customer is told so
+    assert events[3]["cart"]["subtotal"] == 250  # and the cart panel shows it
+
+
+def test_three_overloaded_answers_then_a_good_one_is_a_normal_turn(session, user, menu, state):
+    llm, waited = retrying(overloaded(), overloaded(), overloaded(), say("What would you like to eat?"))
+
+    events = chat(llm, state, "paneer tikka please")
+
+    assert waited == [1, 2, 4]
+    assert kinds(events) == ["message", "done"]
+    assert "error" not in kinds(events) and cart_items(session) == []
+
+
+def test_a_failure_before_place_order_uses_up_no_confirmation_and_creates_no_order(session, user, menu, state):
+    preview_one_tikka(state)
+    assert confirmations(session, used=False) == 1
+
+    llm, waited = retrying(overloaded(), overloaded(), overloaded(), overloaded())
+    events = chat(llm, state, "yes")  # a yes, but the model never gets as far as calling place_order
+
+    assert waited == [1, 2, 4]
+    assert orders(session) == 0
+    assert confirmations(session, used=True) == 0 and confirmations(session, used=False) == 1
+    assert cart_items(session) == [(TIKKA, 1)]
+    assert "Reply 'yes'" in events[0]["text"]
+
+    # nothing was lost: the same confirmation still works on the next try
+    chat(FakeLLM(call("place_order"), say("Placed.")), state, "yes")
+    assert orders(session) == 1 and confirmations(session, used=True) == 1
+
+
+def test_a_failure_after_the_order_was_placed_cannot_lead_to_a_second_order(session, user, menu, state):
+    preview_one_tikka(state)
+
+    llm, _ = retrying(call("place_order"), overloaded(), overloaded(), overloaded(), overloaded())
+    events = chat(llm, state, "yes")
+
+    assert orders(session) == 1 and confirmations(session, used=True) == 1
+    assert "order #1 has been placed" in events[-2]["text"]
+    assert cart_items(session) == []  # the cart was closed with the order
+
+    # the customer, unsure, says yes again: there is nothing left to confirm
+    chat(FakeLLM(call("place_order"), say("There is nothing to place.")), state, "yes")
+    assert orders(session) == 1
+
+
+def test_a_failure_with_no_tool_calls_at_all_changes_nothing(session, user, menu, state):
+    llm, _ = retrying(overloaded(), overloaded(), overloaded(), overloaded())
+
+    events = chat(llm, state, "paneer tikka please")
+
+    assert kinds(events) == ["error", "done"]
+    assert cart_items(session) == [] and orders(session) == 0 and confirmations(session, used=False) == 0
