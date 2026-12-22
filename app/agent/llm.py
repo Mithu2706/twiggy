@@ -12,6 +12,7 @@ from typing import Protocol
 import httpx
 
 from app import config
+from app.agent.errors import ErrorClass, classify_llm_error, redact
 
 logger = logging.getLogger(__name__)
 
@@ -36,11 +37,43 @@ class LLMReply:
 
 
 class LLMError(Exception):
-    """The model could not be reached or answered badly. The message is safe to log."""
+    """The model could not be reached or answered badly. The message is safe to log.
+
+    `status` is the HTTP status if there was an answer, `provider_message` is the provider's
+    own text (API key removed), `timed_out` says no answer came in time. `kind` is the class
+    the retry policy and the customer-facing message work from.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status: int | None = None,
+        provider_message: str = "",
+        timed_out: bool = False,
+        retry_after: float | None = None,
+    ):
+        super().__init__(message)
+        self.status = status
+        self.provider_message = provider_message
+        self.timed_out = timed_out
+        self.retry_after = retry_after  # seconds, from a Retry-After header
+
+    @property
+    def kind(self) -> ErrorClass:
+        return classify_llm_error(self)
 
 
 class LLM(Protocol):
     def chat(self, messages: list[dict], tools: list[dict]) -> LLMReply: ...
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    """Seconds from a Retry-After header. A date value is ignored."""
+    try:
+        return max(0.0, float(response.headers.get("retry-after", "")))
+    except ValueError:
+        return None
 
 
 class OpenAICompatibleLLM:
@@ -69,7 +102,10 @@ class OpenAICompatibleLLM:
             try:
                 response = httpx.post(url, json=body, headers=headers, timeout=self.timeout)
             except httpx.HTTPError as error:
-                raise LLMError(f"Could not reach the language model: {type(error).__name__}") from error
+                raise LLMError(
+                    f"Could not reach the language model: {type(error).__name__}",
+                    timed_out=isinstance(error, httpx.TimeoutException),
+                ) from error
             if response.status_code in RETRYABLE_STATUS and pause is not None:
                 logger.info("LLM HTTP %s, retrying (attempt %s)", response.status_code, attempt)
                 time.sleep(pause)  # rate limits and "high demand" blips usually pass quickly
@@ -77,8 +113,14 @@ class OpenAICompatibleLLM:
             break
 
         if response.status_code != 200:
-            logger.warning("LLM HTTP %s: %s", response.status_code, response.text[:300])
-            raise LLMError(f"The language model returned HTTP {response.status_code}")
+            detail = redact(response.text[:500], self.api_key)
+            logger.warning("LLM HTTP %s: %s", response.status_code, detail)
+            raise LLMError(
+                f"The language model returned HTTP {response.status_code}",
+                status=response.status_code,
+                provider_message=detail,
+                retry_after=_retry_after(response),
+            )
         try:
             message = response.json()["choices"][0]["message"]
             calls = [
