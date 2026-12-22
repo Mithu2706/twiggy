@@ -128,6 +128,11 @@ class OrderPreview(BaseModel):
     items: list[CartLine]
     eta_minutes: int
     expires_at: datetime
+    requires_budget_confirmation: bool = Field(
+        description="True when the total is above Rs 2000 and the user has not yet confirmed that "
+        "amount. This confirmation_id cannot be placed. Ask the user to confirm the total, then call "
+        "preview_order again with acknowledge_total set to it."
+    )
 
 
 class OrderPlaced(BaseModel):

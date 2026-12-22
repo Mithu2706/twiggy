@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 
-from sqlalchemy import create_engine, event
+from sqlalchemy import create_engine, event, inspect
 from sqlalchemy.orm import DeclarativeBase, Session, sessionmaker
 
 from app import config
@@ -35,11 +35,27 @@ def configure(path: str) -> None:
     SessionLocal.configure(bind=engine)
 
 
+def _add_missing_columns() -> None:
+    """create_all never alters a table that already exists, so add any column a newer
+    version of the code expects. Lets an older database file keep working."""
+    inspector = inspect(engine)
+    with engine.begin() as connection:
+        for table in Base.metadata.sorted_tables:
+            have = {column["name"] for column in inspector.get_columns(table.name)}
+            for column in table.columns:
+                if column.name not in have:
+                    sql = f"ALTER TABLE {table.name} ADD COLUMN {column.name} {column.type.compile(engine.dialect)}"
+                    if column.server_default is not None:
+                        sql += f" DEFAULT {column.server_default.arg.text}"
+                    connection.exec_driver_sql(sql)
+
+
 def init_db() -> None:
-    """Create any missing tables."""
+    """Create any missing tables and columns."""
     from app import models  # noqa: F401  (registers the tables on Base)
 
     Base.metadata.create_all(engine)
+    _add_missing_columns()
 
 
 def get_db() -> Iterator[Session]:

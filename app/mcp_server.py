@@ -146,9 +146,20 @@ def create_mcp_server() -> FastMCP:
         return await _run_as_user(ctx, cart.view_cart)
 
     @mcp.tool()
-    async def preview_order(ctx: Context) -> OrderPreview:
-        """Price the cart and get a confirmation_id (valid 10 minutes). Does not place an order."""
-        return await _run_as_user(ctx, confirmations.preview_order)
+    async def preview_order(
+        ctx: Context,
+        acknowledge_total: Annotated[
+            int | None,
+            Field(description="Only after the user confirmed a total above Rs 2000: that total"),
+        ] = None,
+    ) -> OrderPreview:
+        """Price the cart and get a confirmation_id (valid 10 minutes). Does not place an order.
+
+        If requires_budget_confirmation is true, the id cannot be placed yet."""
+        return await _run_as_user(
+            ctx,
+            lambda session, user: confirmations.preview_order(session, user, acknowledge_total),
+        )
 
     @mcp.tool()
     async def place_order(ctx: Context, confirmation_id: str) -> OrderPlaced:

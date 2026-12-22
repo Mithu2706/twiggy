@@ -139,6 +139,8 @@ class Confirmation(Base):
     total: Mapped[int]
     expires_at: Mapped[datetime] = mapped_column(UTCDateTime)
     used_at: Mapped[datetime | None] = mapped_column(UTCDateTime)
+    # True once the user confirmed a total above BUDGET_CONFIRM_THRESHOLD.
+    budget_acknowledged: Mapped[bool] = mapped_column(default=False, server_default=text("0"))
 
 
 class Order(Base):

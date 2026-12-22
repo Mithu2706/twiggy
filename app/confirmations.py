@@ -17,6 +17,7 @@ from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.commerce import CommerceError, NotFoundError, orders
+from app.config import BUDGET_CONFIRM_THRESHOLD
 from app.commerce.cart import cart_eta_minutes, cart_lines, check_cart_allowed, get_open_cart
 from app.models import Cart, CartStatus, Confirmation, Restaurant, User, utcnow
 from app.schemas import CartLine, OrderPlaced, OrderPreview
@@ -35,8 +36,14 @@ def snapshot_hash(cart: Cart, lines: list[CartLine], total: int) -> str:
     return hashlib.sha256(json.dumps(snapshot, sort_keys=True).encode()).hexdigest()
 
 
-def preview_order(session: Session, user: User) -> OrderPreview:
-    """Issue a confirmation for the open cart. Does NOT create an order."""
+def preview_order(
+    session: Session, user: User, acknowledge_total: int | None = None
+) -> OrderPreview:
+    """Issue a confirmation for the open cart. Does NOT create an order.
+
+    Above BUDGET_CONFIRM_THRESHOLD the confirmation cannot be placed until the user has
+    confirmed the amount: call this again with acknowledge_total equal to the total.
+    """
     cart = get_open_cart(session, user.id)
     lines = cart_lines(session, cart.id) if cart else []
     if not lines:
@@ -48,9 +55,17 @@ def preview_order(session: Session, user: User) -> OrderPreview:
     if eta_minutes is None:
         raise CommerceError("Add your city or location to your profile before ordering")
     check_cart_allowed(session, user, cart)  # the profile may have changed since items were added
-    # TODO(Day 2, step 3): budget confirmation above Rs 2000.
 
     total = sum(line.line_total for line in lines)
+    over_budget = total > BUDGET_CONFIRM_THRESHOLD
+    acknowledged = False
+    if over_budget and acknowledge_total is not None:
+        if acknowledge_total != total:  # the user confirmed a different amount than this cart costs
+            raise CommerceError(
+                f"The total is Rs {total}, not Rs {acknowledge_total}. Ask the user to confirm Rs {total}."
+            )
+        acknowledged = True
+
     confirmation = Confirmation(
         id=secrets.token_urlsafe(32),  # 256 random bits
         user_id=user.id,
@@ -58,6 +73,7 @@ def preview_order(session: Session, user: User) -> OrderPreview:
         cart_snapshot_hash=snapshot_hash(cart, lines, total),
         total=total,
         expires_at=utcnow() + CONFIRMATION_LIFETIME,
+        budget_acknowledged=acknowledged,
     )
     session.add(confirmation)
     session.commit()
@@ -67,6 +83,7 @@ def preview_order(session: Session, user: User) -> OrderPreview:
         items=lines,
         eta_minutes=eta_minutes,
         expires_at=confirmation.expires_at,
+        requires_budget_confirmation=over_budget and not acknowledged,
     )
 
 
@@ -80,6 +97,12 @@ def place_order(session: Session, user: User, confirmation_id: str) -> OrderPlac
         raise CommerceError("This confirmation_id has already been used")
     if utcnow() >= confirmation.expires_at:
         raise CommerceError("This confirmation_id has expired. Call preview_order again.")
+    if confirmation.total > BUDGET_CONFIRM_THRESHOLD and not confirmation.budget_acknowledged:
+        raise CommerceError(
+            f"The total is Rs {confirmation.total}, above Rs {BUDGET_CONFIRM_THRESHOLD}. The user must "
+            f"confirm that amount first: call preview_order again with "
+            f"acknowledge_total={confirmation.total}, then place the new confirmation_id."
+        )
 
     try:
         # 1. Claim the id. Only one caller can change used_at from NULL. This write also
