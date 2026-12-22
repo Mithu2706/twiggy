@@ -156,19 +156,80 @@ Other decisions:
 - **The confirmation id never reaches the model, the page's trace, or the logs.**
 - **Every tool call and its result summary is logged** (`twiggy.agent`, INFO), and each
   one streams to the page as it happens.
-- **The model can fail halfway.** If it does after a preview, the customer still gets the
-  cart and a "reply yes" line (built by the code). If it does after an order was placed,
-  they are told the order exists. Only with nothing to say is it shown as an error.
+- **The model can fail halfway.** See "When the language model fails" below: the customer
+  is told the real class of failure, and the cart and orders are never left in doubt.
 - **Provider details live in `llm.py`.** Gemini 3 models attach a "thought signature" to
   each tool call and reject the next request without it, so extra fields on a tool call
   are carried through unchanged. The agent's own preview is therefore shown to the model
   as a plain note, never as a tool call the model did not make (providers refuse those).
-- **A retired model name fails with HTTP 404.** `LLM_MODEL` needs checking when a model
-  is retired; the provider's model list endpoint shows what a key may use.
+- **A retired model name fails with HTTP 404** and is reported as `MODEL_NOT_FOUND`.
+  `LLM_MODEL` needs checking when a model is retired; the provider's model list endpoint
+  shows what a key may use.
 - **Chats are in memory,** keyed by user and session id (the page makes a new session id
   with "New chat"). A restart loses the pending preview, never the cart: the customer is
   just asked to confirm again.
 - **Plain text only.** The prompt asks for no markdown, and the page strips it anyway.
+
+## When the language model fails
+
+The model is the one part of the system that is outside our control, and it fails in
+different ways that need different answers. All of this lives in `app/agent/errors.py`
+(classes and messages) and `app/agent/llm.py` (the retry and fallback layers).
+
+**Classes.** `classify_llm_error` takes an HTTP status, or an exception, and the provider's
+own message, and returns one class:
+
+| Class | Comes from | Retried? | Customer is told |
+| --- | --- | --- | --- |
+| `RATE_LIMITED` | 429, or "quota" / "rate limit" text | yes | wait a minute and send again |
+| `OVERLOADED` | 500, 502, 503, 504, or "high demand" / "overloaded" text | yes | the model is busy; try again, or ask the admin to switch models |
+| `TIMEOUT` | no answer within `LLM_TIMEOUT_SECONDS`, or 408 | yes | the service did not answer in time |
+| `AUTH` | 401, 403, or "API key" text | no | the key is not accepted; the site owner must check the server configuration |
+| `MODEL_NOT_FOUND` | 404, or "model not found" text | no | the configured model is not available; the site owner must change the model setting |
+| `BAD_REQUEST` | 400 | no | the service rejected the request; start a new chat |
+| `UNKNOWN` | anything else (a reply in the wrong shape, a dropped connection) | no | something went wrong with the AI service |
+
+The status code decides first. The text is read only when the status does not decide it,
+because providers are not consistent: **Gemini reports a wrong API key as HTTP 400**
+("Please pass a valid API key"), so a status-only classifier would call it a bad request.
+This was checked against the real provider with a wrong key and a wrong model name.
+
+**Retry policy** (`RetryingLLM`). Only `RATE_LIMITED`, `OVERLOADED` and `TIMEOUT` are
+retried: waiting cannot fix a wrong key or a retired model, and those fail at once. At most
+3 retries (4 attempts), after 1, 2 and 4 seconds. If the provider sends `Retry-After`, the
+wait is that value if it is longer than the backoff, never more than 10 seconds. The pauses
+and the sleep function can be replaced, so tests run instantly. Asking the model again is
+safe: the call only reads, and tools run afterwards, once.
+
+**A short wait per attempt.** One attempt waits `LLM_TIMEOUT_SECONDS` (default 25), not a
+minute. The provider sometimes accepts a request and never answers it (seen in 2 of the 4
+turns in one server log, always on the call right after `get_menu`, each time costing the full 60 s and
+then failing with `ReadTimeout`). Normal answers take 1 to 10 s, so a call that is still
+silent after 25 s is a stall, and waiting 25 s then asking again recovers where waiting 60 s
+and giving up did not. The worst case is 4 x 25 s plus 7 s of pauses.
+
+**What the customer sees.** One fixed sentence per class, never the provider's text. After
+it comes a line about the cart that is always true:
+
+- the order was placed before the failure: `Your order #N has been placed.`
+- the cart changed during this message: it lists what the cart now holds, and says no
+  order was placed (it never claims "has not changed" when it has);
+- nothing changed: `Your cart has not changed and no order was placed.`
+
+If a priced cart is waiting for confirmation, it is shown with `Reply 'yes'`, and the
+customer can still confirm it: a failed turn does not use up the confirmation.
+
+**What the log keeps.** One warning per failure: user, class, status, and the provider's
+own message (`LLM failed user=16 class=MODEL_NOT_FOUND status=404 ... provider said: ...
+models/x is not found`). The API key is removed first, both the exact value and anything
+shaped like a key. `python scripts/llm_probe.py` makes one request and prints the same.
+
+**Model fallback (optional).** `LLM_FALLBACK_MODELS` lists other models on the same
+provider and key. They are tried, once each in order, only when the main model is still
+`OVERLOADED` after its retries; the log says which model answered. A rate limit, a bad key
+or a missing model would fail the same way elsewhere, so they never trigger it. If every
+fallback fails, the main model's error is the one shown. Untested with a real provider:
+whether Gemini accepts a tool call (with its thought signature) made by a different model.
 
 ## Untrusted data
 
@@ -262,9 +323,14 @@ deployment gaps (host check, eval rate limit).
   can also be fooled the other way: any food word from the menus counts as concrete.
 - **The language model is the weakest link in speed and uptime**, not in safety. On the
   free Gemini key used for testing, one model took 52 seconds for a single reply, another
-  answered 503 "high demand", and a model name was retired. The adapter retries rate
-  limits and overload (three attempts) and the agent degrades gracefully, but a deployed
-  key needs a model that is both fast and stable.
+  answered 503 "high demand", a model name was retired, and the chosen model sometimes
+  never answers a call. Retries, per-class messages and the optional fallback (see "When
+  the language model fails") make this recoverable and honest, but a retry adds 25 s or
+  more to a stalled turn, and a deployed key needs a model that is both fast and stable.
+- **A retry is invisible to the customer.** The chat page shows tool calls as they happen
+  but nothing while the model is being asked again, so a stalled turn looks frozen for
+  about 26 s. The retry is in the log only.
+- **A persistent `TIMEOUT` does not trigger the fallback model**, only `OVERLOADED` does.
 - **Search ETA is an upper bound** (slowest dish on the menu), so it is longer than the
   ETA of the dish actually ordered (Chaat Hub 1: 57 in search, 37 for a cart of one dosa).
 - **Chat state is in memory**, so a deployment must stay at one instance.

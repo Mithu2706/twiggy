@@ -7,11 +7,12 @@ The API key is never printed (and is scrubbed from anything the provider echoes 
 Usage:
     python scripts/llm_probe.py                 # the same prompt and tools as a real chat turn
     python scripts/llm_probe.py --small         # a tiny request, to compare speed
-    python scripts/llm_probe.py --timeout 120   # wait longer than the app's 60 s
+    python scripts/llm_probe.py --timeout 120   # wait longer than the app does
 
 Reads LLM_BASE_URL, LLM_API_KEY and LLM_MODEL from .env, like the app does.
 Common causes: HTTP 404 = model name retired or misspelt (change LLM_MODEL), 401/403 = key
-not accepted, 429 = rate limit, 503 = provider overloaded, "timed out" = model too slow.
+not accepted, 429 = rate limit, 503 = provider overloaded, "no answer" = the provider accepted
+the request and never replied (the app waits LLM_TIMEOUT_SECONDS, then asks again).
 """
 
 import argparse
@@ -41,8 +42,9 @@ def scrub(text: str, secret: str) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--small", action="store_true", help="tiny request: one message, one tool")
-    parser.add_argument("--timeout", type=float, default=60.0, help="seconds to wait (the app uses 60)")
+    parser.add_argument("--timeout", type=float, default=None, help="seconds to wait (default: what the app uses)")
     args = parser.parse_args()
+    args.timeout = args.timeout or config.llm_timeout()
 
     base_url, key, model = config.llm_base_url(), config.llm_api_key(), config.llm_model()
     missing = [n for n, v in (("LLM_BASE_URL", base_url), ("LLM_API_KEY", key), ("LLM_MODEL", model)) if not v]

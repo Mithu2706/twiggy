@@ -62,6 +62,15 @@ wherever this README says `python`.
   or Gemini; `.env.example` shows the URLs). Without them the API and MCP server work
   and `/api/chat` answers 503. If chat later fails with HTTP 404, the model name has
   probably been retired; ask the provider's `/models` endpoint what your key may use.
+- `LLM_TIMEOUT_SECONDS` (optional, default 25) and `LLM_FALLBACK_MODELS` (optional, other
+  models on the same provider, used only when the main one stays "overloaded"). See
+  `ARCHITECTURE.md`, "When the language model fails".
+
+**If the chat says the AI service has a problem,** the message names the cause (busy,
+rate-limited, key not accepted, model not available, no answer in time) and says whether
+your cart changed. The server log has the provider's own words. To test the connection
+without the app, run `python scripts/llm_probe.py`: it prints the HTTP status, how long
+the call took and the provider's message, and never prints the key.
 
 **3. Load the data.** Safe to run again.
 
@@ -226,6 +235,7 @@ with a disk. Prices and free allowances change; check the host's pricing page.
 | `DB_PATH` | a file on the persistent disk, e.g. `/data/twiggy.db` (the Dockerfile's default) |
 | `DATASET_DIR` | the folder with `restaurants.json` and `dishes.json`, e.g. `/srv/dataset` (the Dockerfile's default) |
 | `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | any OpenAI-compatible chat endpoint that supports tool calling. Without them `/api/chat` answers 503; the MCP server still works |
+| `LLM_TIMEOUT_SECONDS`, `LLM_FALLBACK_MODELS` | optional: seconds to wait per model call (default 25), and backup models for when the main one is overloaded |
 | `ALLOWED_HOSTS` | your public host name. Needed only if the host does not set its own (Render, Railway and Fly do) |
 
 Set the key and secret as the host's *secrets*, never in a file you commit.

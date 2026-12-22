@@ -100,7 +100,8 @@ def test_only_busy_slow_and_rate_limited_failures_are_worth_retrying():
 
 def test_redact_removes_the_exact_key_and_key_shaped_strings():
     key = "my-secret-key-value-123456"
-    text = f"bad key {key}; Authorization: Bearer abcdefghijklmnop1234; url ?key=AIzaSyA1234567890abcdefghijklmn&x=1"
+    google_shaped = "AI" + "zaSy" + "A1234567890abcdefghijklmn"  # built here so no key-shaped literal sits in the repo
+    text = f"bad key {key}; Authorization: Bearer abcdefghijklmnop1234; url ?key={google_shaped}&x=1"
 
     cleaned = redact(text, key)
 
