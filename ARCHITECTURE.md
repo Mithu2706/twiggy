@@ -89,6 +89,35 @@ names, never the text). On the Day 1 dataset it finds 8 of 120:
 
 These restaurants are still searchable and orderable; only their description is withheld.
 
+## Deployment
+
+One process, one SQLite file at `DB_PATH`.
+
+- **SQLite on a host without a persistent disk resets on every redeploy or restart.**
+  The file lives in the container's own filesystem, so the database comes back empty.
+  The server re-seeds the restaurants and dishes from `DATASET_DIR`, but every user,
+  token, cart and order is gone, and tokens handed out earlier stop working. Mount a
+  persistent volume at the folder that holds `DB_PATH` (the Dockerfile uses `/data`).
+- **Startup does three things in order:** `init_db` (create tables, add any missing
+  column), `seed_if_empty` (load the dataset only if there are no restaurants), then
+  serve. In production it refuses to start if `TOKEN_SECRET` is missing or `change-me`,
+  and if the database is empty and the dataset is not there: an app with no menu would
+  look healthy and be useless.
+- **The MCP endpoint checks the `Host` header.** FastMCP only accepts localhost by
+  default, so a deployed name would get HTTP 421. `ALLOWED_HOSTS` (or the variable
+  Render, Railway or Fly sets) lists the public names. In production with none known,
+  the check is switched off with a logged warning: every `/mcp` request needs a bearer
+  token anyway, and the check exists to protect unauthenticated servers on a developer's
+  own machine.
+- **Run a single instance.** Chat sessions and rate-limit counters are in memory, and a
+  SQLite file cannot be shared between machines. A second instance would not know about
+  a preview waiting for a "yes" on the first (safe: it would ask again).
+- **Rate limits:** 20 chat messages a minute per user (each can cost several model
+  calls) and 60 eval tokens a minute per address (the endpoint is open by design; a full
+  eval run of the 40 intents stays well below it). Login and signup are not limited yet.
+- **The container runs as root**, so that a mounted volume is writable on every host.
+  A hardening step for later.
+
 ## Decisions where the brief was open
 
 - **MCP SDK is pinned to 1.x.** Version 2 removed `FastMCP`.
@@ -117,5 +146,3 @@ These restaurants are still searchable and orderable; only their description is 
 - **The confirmation does not cover the delivery address.** Changing the profile
   after a preview keeps the confirmation valid and recomputes the ETA.
 - **Cross-city orders are allowed**; the ETA shows the real (very long) travel time.
-- **Deployment:** `/mcp` accepts only localhost Host headers, and `/api/eval/token`
-  has no rate limit.

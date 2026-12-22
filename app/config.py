@@ -26,6 +26,35 @@ def app_env() -> str:
     return os.getenv("APP_ENV", "development")
 
 
+def is_production() -> bool:
+    return app_env().strip().lower() == "production"
+
+
+PLACEHOLDER_SECRETS = {"", "change-me"}
+
+
+def check_production_settings() -> None:
+    """Refuse to start in production with the placeholder secret from .env.example."""
+    if is_production() and token_secret().strip() in PLACEHOLDER_SECRETS:
+        raise RuntimeError(
+            "Refusing to start: APP_ENV=production but TOKEN_SECRET is missing or still 'change-me'. "
+            "Set it to a long random value, for example: python -c \"import secrets; print(secrets.token_hex(32))\""
+        )
+
+
+def allowed_hosts() -> list[str]:
+    """Public host names this server answers to. The MCP endpoint rejects any other Host header.
+
+    Set ALLOWED_HOSTS (comma separated) yourself, or rely on the variables Render, Railway and
+    Fly set for you.
+    """
+    names = os.getenv("ALLOWED_HOSTS", "").split(",")
+    names += [os.getenv("RENDER_EXTERNAL_HOSTNAME", ""), os.getenv("RAILWAY_PUBLIC_DOMAIN", "")]
+    if os.getenv("FLY_APP_NAME"):
+        names.append(f"{os.environ['FLY_APP_NAME']}.fly.dev")
+    return [name.strip() for name in names if name.strip()]
+
+
 # The language model behind the Genie: any OpenAI-compatible chat endpoint with tool calling.
 def llm_base_url() -> str | None:
     return os.getenv("LLM_BASE_URL") or None

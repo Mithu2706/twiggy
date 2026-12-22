@@ -11,12 +11,13 @@ from typing import Annotated, TypeVar
 import anyio.to_thread
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.server.transport_security import TransportSecuritySettings
 from pydantic import Field
 from sqlalchemy.orm import Session
 from starlette.datastructures import Headers
 from starlette.responses import JSONResponse
 
-from app import auth, confirmations, db
+from app import auth, config, confirmations, db
 from app.commerce import CommerceError, cart, orders, search
 from app.models import User
 from app.schemas import (
@@ -91,15 +92,37 @@ async def _run_as_user(ctx: Context, action: Callable[[Session, User], T]) -> T:
     return await anyio.to_thread.run_sync(work)
 
 
+def transport_security() -> TransportSecuritySettings | None:
+    """Which Host headers the MCP endpoint accepts.
+
+    FastMCP's default is localhost only, which would reject a deployed host name. Listing the
+    public names keeps the check on. In production with no names known the check is switched
+    off (and logged): every request already needs a bearer token, and the check exists to
+    protect unauthenticated servers on a developer's own machine.
+    """
+    hosts = config.allowed_hosts()
+    if hosts:
+        local_hosts = ["127.0.0.1:*", "localhost:*", "[::1]:*"]
+        local_origins = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]
+        return TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=local_hosts + hosts + [f"{host}:*" for host in hosts],
+            allowed_origins=local_origins + [f"{scheme}://{host}" for host in hosts for scheme in ("https", "http")],
+        )
+    if config.is_production():
+        logger.warning("Production with no ALLOWED_HOSTS: the MCP host check is off. Set ALLOWED_HOSTS to your domain.")
+        return TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    return None  # development: FastMCP's default, localhost only
+
+
 def create_mcp_server() -> FastMCP:
     mcp = FastMCP(
         "twiggy-commerce",
         instructions=INSTRUCTIONS,
         stateless_http=True,  # no session state: every request carries its own token
         json_response=True,  # plain JSON replies, easy to test with curl
+        transport_security=transport_security(),
     )
-    # TODO(Day 2, deployment): FastMCP only accepts localhost Host headers by default.
-    # Set transport_security with the public host name before deploying.
 
     @mcp.tool()
     async def search_restaurants(

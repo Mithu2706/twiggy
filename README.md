@@ -22,7 +22,7 @@ py -3.11 -m venv .venv
 ```
 
 ```powershell
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
 
 macOS or Linux:
@@ -30,8 +30,11 @@ macOS or Linux:
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
-pip install -r requirements.txt
+pip install -r requirements-dev.txt
 ```
+
+(`requirements-dev.txt` is the app plus the test tools. The server alone needs only
+`requirements.txt`.)
 
 If PowerShell refuses to run `Activate.ps1`, skip it and use `.\.venv\Scripts\python.exe`
 wherever this README says `python`.
@@ -133,9 +136,94 @@ Claude Desktop starts local servers as commands, so use the `mcp-remote` bridge
 }
 ```
 
+## Deploy
+
+> **Not yet tried on a real host.** The server's production start (placeholder-secret
+> refusal, self-seeding, `/health`, `/mcp`) was run locally, but the Docker image was not
+> built and no host was used, because Docker and the host CLIs were not available where
+> this was written. Expect to fix small things on the first deploy.
+
+**Before you pick a host, know three things.**
+
+1. **The dataset is not in the repository, and the server needs it.** On first start,
+   with an empty database, it loads `restaurants.json` and `dishes.json` from
+   `DATASET_DIR`. In production, if the database is empty and those files are not
+   there, **the server stops with an error** instead of running with no menu. So the two
+   files must be on the host's machine. The Dockerfile expects them in a `dataset/`
+   folder next to it at build time (git ignores that folder, so it is never committed).
+2. **The database needs a persistent disk.** Without one, every redeploy or restart
+   empties it, and all tokens stop working (see `ARCHITECTURE.md`, "Deployment").
+3. **The host must not go to sleep.** The tool is meant to work without you. A sleeping
+   host answers the first request about a minute late, which a test client will time
+   out on.
+
+| Host | Sleeps? | Keeps the database? | Dataset |
+| --- | --- | --- | --- |
+| **Fly.io** (recommended) | No, unless you turn auto-stop on. Set it off. | Yes, with a volume | `fly deploy` builds from your folder, so `dataset/` goes in |
+| Render, free | **Yes: after 15 minutes idle, about a minute to wake** | **No disk on free** | Builds from git, so the dataset is not there |
+| Render, paid | No | Yes, with a disk | Upload it to the disk |
+| Railway, free plan | Yes, when idle | Volumes exist | Check that `railway up` includes a git-ignored folder |
+| Railway, paid | No | Yes, with a volume | as above |
+
+So: use **Fly.io** (always-on machine plus a volume), or a paid Render or Railway plan
+with a disk. Prices and free allowances change; check the host's pricing page.
+
+**Environment variables to set on the host**
+
+| Variable | Value |
+| --- | --- |
+| `APP_ENV` | `production` (the Dockerfile sets this already) |
+| `TOKEN_SECRET` | a long random string; the server refuses to start if it is missing or `change-me` |
+| `DB_PATH` | a file on the persistent disk, e.g. `/data/twiggy.db` (the Dockerfile's default) |
+| `DATASET_DIR` | the folder with `restaurants.json` and `dishes.json`, e.g. `/srv/dataset` (the Dockerfile's default) |
+| `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL` | any OpenAI-compatible chat endpoint that supports tool calling. Without them `/api/chat` answers 503; the MCP server still works |
+| `ALLOWED_HOSTS` | your public host name. Needed only if the host does not set its own (Render, Railway and Fly do) |
+
+Set the key and secret as the host's *secrets*, never in a file you commit.
+
+**Fly.io, step by step**
+
+```powershell
+mkdir dataset
+copy <your dataset folder>\restaurants.json dataset\
+copy <your dataset folder>\dishes.json dataset\
+fly launch --no-deploy
+fly volumes create twiggy_data --size 1
+```
+
+Then edit the generated `fly.toml` so that it has these (names as in Fly's current
+docs; check them there if `fly deploy` complains):
+
+```toml
+[mounts]
+  source = "twiggy_data"
+  destination = "/data"
+
+[http_service]
+  internal_port = 8000
+  force_https = true
+  auto_stop_machines = "off"     # do not sleep
+  min_machines_running = 1
+```
+
+Set the secrets, then deploy and check:
+
+```powershell
+fly secrets set TOKEN_SECRET=<random string> LLM_BASE_URL=<url> LLM_API_KEY=<key> LLM_MODEL=<model>
+fly deploy
+curl https://<your-app>.fly.dev/health
+```
+
+`/health` should answer `{"ok":true}`. Then follow `docs/MCP_CLIENT_TEST.md` against
+`https://<your-app>.fly.dev/mcp`. Keep it to one machine: chats and rate limits are
+kept in memory and SQLite is a single file.
+
+**Any other Docker host:** `docker build -t twiggy .` (with `dataset/` present), then run
+it with the variables above, a volume mounted at `/data` and the port in `$PORT`.
+
 ## Evals
 
-_Placeholder: the eval script over `intents.json` arrives on Day 2._
+_Placeholder: the eval script over `intents.json` arrives on Day 3._
 
 ## Not built yet (Day 2)
 

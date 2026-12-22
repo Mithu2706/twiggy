@@ -1,9 +1,6 @@
 """The Genie chat endpoint: POST /api/chat streams the agent's work as Server-Sent Events."""
 
 import json
-import threading
-import time
-from collections import deque
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
@@ -27,26 +24,6 @@ MAX_MESSAGE_LENGTH = 500
 class ChatRequest(BaseModel):
     message: str = Field(min_length=1, max_length=MAX_MESSAGE_LENGTH)
     session_id: str = Field("default", min_length=1, max_length=64)
-
-
-class RateLimiter:
-    """At most `limit` messages per user in any 60 seconds. In memory, so per server process."""
-
-    def __init__(self, limit: int = MESSAGES_PER_MINUTE):
-        self.limit = limit
-        self._recent: dict[int, deque[float]] = {}
-        self._lock = threading.Lock()
-
-    def allow(self, user_id: int) -> bool:
-        now = time.monotonic()
-        with self._lock:
-            recent = self._recent.setdefault(user_id, deque())
-            while recent and now - recent[0] > 60:
-                recent.popleft()
-            if len(recent) >= self.limit:
-                return False
-            recent.append(now)
-            return True
 
 
 def get_llm() -> LLM | None:

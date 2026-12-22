@@ -2,7 +2,7 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, HTTPException, Request
 from sqlalchemy.orm import Session
 
 from app import auth
@@ -13,14 +13,17 @@ from app.schemas import EvalTokenRequest, TokenResponse
 
 router = APIRouter(prefix="/api")
 
-# TODO(Day 2): the eval script runs intents.json end to end using this endpoint.
-# TODO(Day 2, deployment): this endpoint is open by design (the brief requires it);
-# add rate limiting before putting it on the internet.
+# This endpoint is open by design (the brief requires it), so each address is limited.
+# The limit is generous: an eval run of every intent in intents.json stays far below it.
+EVAL_TOKENS_PER_MINUTE = 60
 
 
 @router.post("/eval/token", response_model=TokenResponse)
-def create_eval_token(body: EvalTokenRequest, session: Session = Depends(get_db)):
+def create_eval_token(request: Request, body: EvalTokenRequest, session: Session = Depends(get_db)):
     """Create a fresh user with the given profile and return their token."""
+    caller = request.client.host if request.client else "unknown"
+    if not request.app.state.eval_limiter.allow(caller):
+        raise HTTPException(429, "Too many eval tokens from this address. Wait a minute and try again.")
     user = auth.create_user(
         session,
         email=f"eval-{uuid.uuid4().hex}@eval.twiggy.test",
