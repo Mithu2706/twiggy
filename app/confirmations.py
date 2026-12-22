@@ -17,7 +17,7 @@ from sqlalchemy import update
 from sqlalchemy.orm import Session
 
 from app.commerce import CommerceError, NotFoundError, orders
-from app.commerce.cart import cart_eta_minutes, cart_lines, get_open_cart
+from app.commerce.cart import cart_eta_minutes, cart_lines, check_cart_allowed, get_open_cart
 from app.models import Cart, CartStatus, Confirmation, Restaurant, User, utcnow
 from app.schemas import CartLine, OrderPlaced, OrderPreview
 
@@ -47,7 +47,8 @@ def preview_order(session: Session, user: User) -> OrderPreview:
     eta_minutes = cart_eta_minutes(session, user.id, cart)
     if eta_minutes is None:
         raise CommerceError("Add your city or location to your profile before ordering")
-    # TODO(Day 2): guardrails. Check diet, allergens and budget before issuing a confirmation.
+    check_cart_allowed(session, user, cart)  # the profile may have changed since items were added
+    # TODO(Day 2, step 3): budget confirmation above Rs 2000.
 
     total = sum(line.line_total for line in lines)
     confirmation = Confirmation(
@@ -114,7 +115,7 @@ def place_order(session: Session, user: User, confirmation_id: str) -> OrderPlac
         eta_minutes = cart_eta_minutes(session, user.id, cart)
         if eta_minutes is None:
             raise CommerceError("Add your city or location to your profile before ordering")
-        # TODO(Day 2): guardrails. Re-check here; the profile may have changed since the preview.
+        check_cart_allowed(session, user, cart)  # the profile may have changed since the preview
 
         order = orders.create_order(session, user.id, restaurant.id, total, eta_minutes)
         session.commit()

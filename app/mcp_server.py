@@ -120,9 +120,9 @@ def create_mcp_server() -> FastMCP:
 
     @mcp.tool()
     async def get_menu(ctx: Context, restaurant_id: str) -> Menu:
-        """All dishes of one restaurant, with allergens, veg type, price and prep time."""
+        """Dishes of one restaurant that this user may order, plus how many were hidden and why."""
         return await _run_as_user(
-            ctx, lambda session, _user: search.get_menu(session, restaurant_id)
+            ctx, lambda session, user: search.get_menu(session, user, restaurant_id)
         )
 
     @mcp.tool()

@@ -29,8 +29,11 @@ def _restaurant(restaurant_id: str, name: str, is_open: bool) -> Restaurant:
     )
 
 
-def _dish(dish_id: str, restaurant_id: str, price: int, prep_minutes: int) -> Dish:
-    return Dish(
+def make_dish(
+    dish_id: str, restaurant_id: str, price: int = 100, prep_minutes: int = 10, **overrides
+) -> Dish:
+    """A veg, Jain-friendly dish with no allergens. Override any column by keyword."""
+    fields = dict(
         id=dish_id,
         restaurant_id=restaurant_id,
         name=f"Dish {dish_id}",
@@ -42,6 +45,7 @@ def _dish(dish_id: str, restaurant_id: str, price: int, prep_minutes: int) -> Di
         prep_minutes=prep_minutes,
         rating=4.0,
     )
+    return Dish(**{**fields, **overrides})
 
 
 @pytest.fixture
@@ -59,11 +63,11 @@ def session(tmp_path):
         session.flush()
         session.add_all(
             [
-                _dish("D9001", OPEN_ID, price=100, prep_minutes=10),
-                _dish("D9002", OPEN_ID, price=150, prep_minutes=25),
-                _dish("D9003", OPEN_ID, price=900, prep_minutes=15),  # three of these pass Rs 2000
-                _dish("D9101", CLOSED_ID, price=90, prep_minutes=10),
-                _dish("D9201", OTHER_OPEN_ID, price=80, prep_minutes=10),
+                make_dish("D9001", OPEN_ID, price=100, prep_minutes=10),
+                make_dish("D9002", OPEN_ID, price=150, prep_minutes=25),
+                make_dish("D9003", OPEN_ID, price=900, prep_minutes=15),  # three of these pass Rs 2000
+                make_dish("D9101", CLOSED_ID, price=90, prep_minutes=10),
+                make_dish("D9201", OTHER_OPEN_ID, price=80, prep_minutes=10),
             ]
         )
         session.commit()

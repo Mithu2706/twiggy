@@ -87,8 +87,12 @@ class DishSummary(BaseModel):
 
 
 class Menu(BaseModel):
+    """Only dishes this user may order. The rest are counted, not listed."""
+
     restaurant_id: str
     dishes: list[DishSummary]
+    hidden_count: int = Field(0, description="Dishes hidden by the user's diet or allergens")
+    hidden_by_reason: dict[str, int] = Field(default_factory=dict)
 
 
 # --- cart ---

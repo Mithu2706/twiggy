@@ -5,6 +5,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.commerce import CommerceError, NotFoundError, eta
+from app.guardrails import dish_allowed
 from app.models import Cart, CartItem, CartStatus, Dish, Profile, Restaurant, User
 from app.schemas import CartLine, CartRestaurant, CartView
 
@@ -64,6 +65,21 @@ def view_cart(session: Session, user: User) -> CartView:
     )
 
 
+def check_cart_allowed(session: Session, user: User, cart: Cart) -> None:
+    """Re-check every dish in the cart against the profile as it is now."""
+    profile = session.get(Profile, user.id)
+    dishes = session.scalars(
+        select(Dish).join(CartItem, CartItem.dish_id == Dish.id).where(CartItem.cart_id == cart.id)
+    )
+    for dish in dishes:
+        allowed, reason = dish_allowed(dish, profile)
+        if not allowed:
+            raise CommerceError(
+                f"{dish.name} ({dish.id}) is in your cart but is not allowed for your profile: "
+                f"{reason}. Remove it (add_to_cart with quantity 0) and try again."
+            )
+
+
 def _lock_open_cart(session: Session, cart_id: int) -> None:
     """A no-op UPDATE takes SQLite's write lock until we commit, and proves the cart is
     still open: it was not ordered or emptied since we read it."""
@@ -118,7 +134,10 @@ def add_to_cart(
     dish = session.get(Dish, dish_id)
     if dish is None or dish.restaurant_id != restaurant_id:
         raise NotFoundError(f"Dish {dish_id} is not on the menu of restaurant {restaurant_id}")
-    # TODO(Day 2, step 2): refuse dishes the profile's diet or allergens rule out.
+    allowed, reason = dish_allowed(dish, session.get(Profile, user.id))
+    if not allowed:
+        raise CommerceError(f"{dish.name} ({dish.id}) is not allowed for your profile: {reason}")
+    # TODO(Day 2, step 3): budget is checked at preview time, not here.
 
     cart = get_open_cart(session, user.id)
     if cart is None:
