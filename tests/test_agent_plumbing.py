@@ -6,7 +6,6 @@ import httpx
 import pytest
 
 from app import mcp_server
-from app.agent import llm as llm_module
 from app.agent.llm import LLMError, OpenAICompatibleLLM
 from app.agent.tools import TOOLS, model_tool_specs, parse_args
 
@@ -20,15 +19,7 @@ def completion(message: dict) -> dict:
 
 
 @pytest.fixture
-def pauses(monkeypatch):
-    """Records how long the adapter waited between retries, without waiting."""
-    waited = []
-    monkeypatch.setattr(llm_module.time, "sleep", waited.append)
-    return waited
-
-
-@pytest.fixture
-def adapter(pauses):
+def adapter():
     return OpenAICompatibleLLM("http://llm.test/", "test-key", "test-model")
 
 
@@ -73,33 +64,58 @@ def test_provider_extras_on_a_tool_call_are_kept(adapter, monkeypatch):
     assert reply.tool_calls[0].extra_content == signature
 
 
-def test_overload_and_rate_limits_are_retried_with_a_growing_pause(adapter, pauses, monkeypatch):
-    answers = [response(503), response(429), response(200, completion({"content": "ok"}))]
-    monkeypatch.setattr(httpx, "post", lambda *a, **k: answers.pop(0))
-
-    assert adapter.chat([], []).content == "ok"
-    assert pauses == [2, 5]
-
-
-def test_persistent_failure_raises_after_three_attempts_and_does_not_leak_the_key(adapter, pauses, monkeypatch):
+def test_the_adapter_makes_one_attempt_and_reports_status_and_the_providers_words(adapter, monkeypatch):
+    """Retrying is RetryingLLM's job (test_llm_retry.py): the adapter asks once and says what happened."""
     attempts = []
-    monkeypatch.setattr(httpx, "post", lambda *a, **k: attempts.append(1) or response(503))
+    body = {"error": {"message": "The model is overloaded. Key test-key was seen."}}
+    answer = httpx.Response(503, json=body, headers={"retry-after": "3"}, request=httpx.Request("POST", "http://x"))
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: attempts.append(1) or answer)
 
     with pytest.raises(LLMError) as error:
         adapter.chat([], [])
 
-    assert len(attempts) == 3 and pauses == [2, 5]
-    assert "503" in str(error.value) and "test-key" not in str(error.value)
+    assert len(attempts) == 1
+    assert error.value.status == 503 and error.value.retry_after == 3.0
+    assert "overloaded" in error.value.provider_message
+    assert "test-key" not in error.value.provider_message and "test-key" not in str(error.value)
 
 
-def test_a_client_error_is_not_retried(adapter, pauses, monkeypatch):
-    attempts = []
-    monkeypatch.setattr(httpx, "post", lambda *a, **k: attempts.append(1) or response(400))
+def test_a_timeout_is_reported_as_one(adapter, monkeypatch):
+    def stall(*args, **kwargs):
+        raise httpx.ReadTimeout("no answer")
 
-    with pytest.raises(LLMError, match="400"):
+    monkeypatch.setattr(httpx, "post", stall)
+
+    with pytest.raises(LLMError, match="ReadTimeout") as error:
         adapter.chat([], [])
 
-    assert len(attempts) == 1 and pauses == []
+    assert error.value.timed_out and error.value.status is None
+
+
+def test_a_client_error_carries_its_status(adapter, monkeypatch):
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: response(400))
+
+    with pytest.raises(LLMError, match="400") as error:
+        adapter.chat([], [])
+
+    assert error.value.status == 400
+
+
+def test_the_wait_for_an_answer_comes_from_the_environment(monkeypatch):
+    sent = {}
+    monkeypatch.setattr(httpx, "post", lambda url, json, headers, timeout: sent.update(timeout=timeout) or response(200, completion({"content": "x"})))
+
+    monkeypatch.delenv("LLM_TIMEOUT_SECONDS", raising=False)
+    OpenAICompatibleLLM("http://llm.test", "k", "m").chat([], [])
+    assert sent["timeout"] == 25.0  # a short default: a stalled call is asked again, not awaited for a minute
+
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "40")
+    OpenAICompatibleLLM("http://llm.test", "k", "m").chat([], [])
+    assert sent["timeout"] == 40.0
+
+    monkeypatch.setenv("LLM_TIMEOUT_SECONDS", "nonsense")
+    OpenAICompatibleLLM("http://llm.test", "k", "m").chat([], [])
+    assert sent["timeout"] == 25.0
 
 
 def test_a_network_error_raises_llm_error(adapter, monkeypatch):

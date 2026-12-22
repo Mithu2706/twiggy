@@ -66,3 +66,16 @@ def llm_api_key() -> str | None:
 
 def llm_model() -> str | None:
     return os.getenv("LLM_MODEL") or None
+
+
+DEFAULT_LLM_TIMEOUT = 25.0
+
+
+def llm_timeout() -> float:
+    """Seconds to wait for one model answer before asking again. Normal answers take 1 to 10.
+    A call that is still silent after this is a stall, so a short wait plus a retry beats a long wait."""
+    try:
+        value = float(os.getenv("LLM_TIMEOUT_SECONDS", ""))
+    except ValueError:
+        return DEFAULT_LLM_TIMEOUT
+    return value if value > 0 else DEFAULT_LLM_TIMEOUT

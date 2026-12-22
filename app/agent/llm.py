@@ -12,12 +12,12 @@ from typing import Protocol
 import httpx
 
 from app import config
-from app.agent.errors import ErrorClass, classify_llm_error, redact
+from app.agent.errors import RETRYABLE, ErrorClass, classify_llm_error, redact
 
 logger = logging.getLogger(__name__)
 
-RETRYABLE_STATUS = {429, 500, 502, 503, 504}
-RETRY_PAUSES = (2, 5, None)  # seconds to wait after attempt 1 and 2; None = last attempt, give up
+RETRY_DELAYS = (1, 2, 4)  # seconds before retry 1, 2 and 3: at most 3 retries, 4 attempts in all
+MAX_RETRY_AFTER = 10  # never wait longer than this for a provider's Retry-After header
 
 
 @dataclass
@@ -77,11 +77,13 @@ def _retry_after(response: httpx.Response) -> float | None:
 
 
 class OpenAICompatibleLLM:
-    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 60.0):
+    """One HTTP request per `chat` call. Waiting and retrying is `RetryingLLM`'s job."""
+
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: float | None = None):
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.model = model
-        self.timeout = timeout
+        self.timeout = timeout if timeout is not None else config.llm_timeout()
 
     @classmethod
     def from_env(cls) -> "OpenAICompatibleLLM | None":
@@ -98,23 +100,17 @@ class OpenAICompatibleLLM:
         headers = {"Authorization": f"Bearer {self.api_key}"}
         url = f"{self.base_url}/chat/completions"
 
-        for attempt, pause in enumerate(RETRY_PAUSES, start=1):
-            try:
-                response = httpx.post(url, json=body, headers=headers, timeout=self.timeout)
-            except httpx.HTTPError as error:
-                raise LLMError(
-                    f"Could not reach the language model: {type(error).__name__}",
-                    timed_out=isinstance(error, httpx.TimeoutException),
-                ) from error
-            if response.status_code in RETRYABLE_STATUS and pause is not None:
-                logger.info("LLM HTTP %s, retrying (attempt %s)", response.status_code, attempt)
-                time.sleep(pause)  # rate limits and "high demand" blips usually pass quickly
-                continue
-            break
+        try:
+            response = httpx.post(url, json=body, headers=headers, timeout=self.timeout)
+        except httpx.HTTPError as error:
+            raise LLMError(
+                f"Could not reach the language model: {type(error).__name__}",
+                timed_out=isinstance(error, httpx.TimeoutException),
+            ) from error
 
         if response.status_code != 200:
             detail = redact(response.text[:500], self.api_key)
-            logger.warning("LLM HTTP %s: %s", response.status_code, detail)
+            logger.warning("LLM model=%s HTTP %s: %s", self.model, response.status_code, detail)
             raise LLMError(
                 f"The language model returned HTTP {response.status_code}",
                 status=response.status_code,
@@ -135,3 +131,45 @@ class OpenAICompatibleLLM:
         except (KeyError, IndexError, TypeError, ValueError) as error:
             raise LLMError("The language model sent a reply in an unexpected shape") from error
         return LLMReply(content=message.get("content"), tool_calls=calls)
+
+
+class RetryingLLM:
+    """Asks again when a failure is the kind that passes: rate limits, a busy provider, a stall.
+
+    A wrong key, a retired model or a rejected request fails at once, because waiting cannot
+    fix it. Asking the model again is safe: the call only reads, and tools run afterwards.
+    `delays` and `sleep` can be replaced so tests do not wait.
+    """
+
+    def __init__(self, inner: LLM, delays: tuple[float, ...] = RETRY_DELAYS, sleep=time.sleep):
+        self.inner = inner
+        self.delays = delays
+        self.sleep = sleep
+
+    def chat(self, messages: list[dict], tools: list[dict]) -> LLMReply:
+        for retries_done, delay in enumerate((*self.delays, None)):
+            try:
+                return self.inner.chat(messages, tools)
+            except LLMError as error:
+                if error.kind not in RETRYABLE or delay is None:
+                    raise  # not worth retrying, or out of retries
+                wait = self._wait(delay, error)
+                logger.info(
+                    "LLM %s (HTTP %s), retry %s of %s in %.1fs",
+                    error.kind.value, error.status or "none", retries_done + 1, len(self.delays), wait,
+                )
+                self.sleep(wait)
+        raise AssertionError("unreachable")  # the loop either returns or raises
+
+    @staticmethod
+    def _wait(delay: float, error: LLMError) -> float:
+        """The backoff delay, or the provider's Retry-After (up to 10 s) if that is longer."""
+        if error.retry_after:
+            return max(delay, min(error.retry_after, MAX_RETRY_AFTER))
+        return delay
+
+
+def build_llm() -> LLM | None:
+    """The model the app uses, from the environment: None if it is not configured."""
+    adapter = OpenAICompatibleLLM.from_env()
+    return RetryingLLM(adapter) if adapter else None

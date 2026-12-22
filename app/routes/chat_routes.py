@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 
 from app import auth
 from app.agent.genie import Genie
-from app.agent.llm import LLM, OpenAICompatibleLLM
+from app.agent.llm import LLM, build_llm
 from app.commerce import cart
 from app.db import get_db
 from app.models import User
@@ -28,7 +28,7 @@ class ChatRequest(BaseModel):
 
 def get_llm() -> LLM | None:
     """The model behind the Genie. Tests replace this dependency with a fake."""
-    return OpenAICompatibleLLM.from_env()
+    return build_llm()
 
 
 def server_sent(event: dict) -> str:
