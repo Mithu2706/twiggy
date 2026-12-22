@@ -30,6 +30,7 @@ class UTCDateTime(TypeDecorator):
 class CartStatus(StrEnum):
     OPEN = "open"
     ORDERED = "ordered"
+    CLEARED = "cleared"  # the last item was removed
 
 
 class OrderStatus(StrEnum):

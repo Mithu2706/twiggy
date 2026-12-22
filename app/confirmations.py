@@ -98,7 +98,7 @@ def place_order(session: Session, user: User, confirmation_id: str) -> OrderPlac
             .values(status=CartStatus.ORDERED)
         )
         if closed.rowcount != 1:
-            raise CommerceError("This cart has already been ordered")
+            raise CommerceError("This cart has already been ordered or emptied")
 
         # 3. Re-read the cart and compare it with what was previewed.
         session.expire_all()

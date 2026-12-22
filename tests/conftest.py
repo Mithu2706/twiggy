@@ -10,6 +10,7 @@ from app.models import Dish, Restaurant
 
 OPEN_ID = "R900"
 CLOSED_ID = "R901"
+OTHER_OPEN_ID = "R902"
 
 
 def _restaurant(restaurant_id: str, name: str, is_open: bool) -> Restaurant:
@@ -49,14 +50,20 @@ def session(tmp_path):
     db.init_db()
     with db.SessionLocal() as session:
         session.add_all(
-            [_restaurant(OPEN_ID, "Open Kitchen", True), _restaurant(CLOSED_ID, "Shut Kitchen", False)]
+            [
+                _restaurant(OPEN_ID, "Open Kitchen", True),
+                _restaurant(CLOSED_ID, "Shut Kitchen", False),
+                _restaurant(OTHER_OPEN_ID, "Third Kitchen", True),
+            ]
         )
         session.flush()
         session.add_all(
             [
                 _dish("D9001", OPEN_ID, price=100, prep_minutes=10),
                 _dish("D9002", OPEN_ID, price=150, prep_minutes=25),
+                _dish("D9003", OPEN_ID, price=900, prep_minutes=15),  # three of these pass Rs 2000
                 _dish("D9101", CLOSED_ID, price=90, prep_minutes=10),
+                _dish("D9201", OTHER_OPEN_ID, price=80, prep_minutes=10),
             ]
         )
         session.commit()
@@ -69,7 +76,9 @@ def make_user(session):
     """Create a user about 2.2 km north of the test restaurants."""
 
     def make(email: str = "a@eval.twiggy.test"):
-        user = auth.create_user(session, email, auth.NO_PASSWORD, city="Testville", lat=12.99, lng=77.59)
+        user = auth.create_user(
+            session, email, auth.NO_PASSWORD, diet="veg", city="Testville", lat=12.99, lng=77.59
+        )
         session.commit()
         return user
 

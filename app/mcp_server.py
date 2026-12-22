@@ -130,9 +130,11 @@ def create_mcp_server() -> FastMCP:
         ctx: Context,
         restaurant_id: str,
         dish_id: str,
-        quantity: Annotated[int, Field(ge=1, le=cart.MAX_QUANTITY)] = 1,
+        quantity: Annotated[
+            int, Field(ge=0, le=cart.MAX_QUANTITY, description="1 to 20 adds that many; 0 removes the dish")
+        ] = 1,
     ) -> CartView:
-        """Add a dish to the cart. A cart holds dishes from one open restaurant only."""
+        """Add a dish to the cart, or remove it with quantity 0. A cart holds one open restaurant only."""
         return await _run_as_user(
             ctx,
             lambda session, user: cart.add_to_cart(session, user, restaurant_id, dish_id, quantity),

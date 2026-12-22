@@ -5,7 +5,7 @@ import pytest
 from app import confirmations
 from app.commerce import CommerceError, cart, search
 from app.models import Restaurant
-from tests.conftest import CLOSED_ID, OPEN_ID
+from tests.conftest import CLOSED_ID, OPEN_ID, OTHER_OPEN_ID
 
 
 def close(session, restaurant_id):
@@ -38,4 +38,4 @@ def test_place_refuses_a_restaurant_that_closed_after_preview(session, user):
 
 def test_search_lists_closed_restaurants_as_closed(session, user):
     results = search.search_restaurants(session, user).restaurants
-    assert {r.id: r.is_open for r in results} == {OPEN_ID: True, CLOSED_ID: False}
+    assert {r.id: r.is_open for r in results} == {OPEN_ID: True, CLOSED_ID: False, OTHER_OPEN_ID: True}

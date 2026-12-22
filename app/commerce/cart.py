@@ -64,11 +64,52 @@ def view_cart(session: Session, user: User) -> CartView:
     )
 
 
+def _lock_open_cart(session: Session, cart_id: int) -> None:
+    """A no-op UPDATE takes SQLite's write lock until we commit, and proves the cart is
+    still open: it was not ordered or emptied since we read it."""
+    still_open = session.execute(
+        update(Cart)
+        .where(Cart.id == cart_id, Cart.status == CartStatus.OPEN)
+        .values(status=CartStatus.OPEN)
+    )
+    if still_open.rowcount != 1:
+        raise CommerceError("Your cart was just ordered or emptied. Try again.")
+
+
+def remove_from_cart(session: Session, user: User, restaurant_id: str, dish_id: str) -> CartView:
+    """Remove a dish. Removing the last one clears the cart, so another restaurant can be chosen.
+
+    Always allowed, even if the restaurant has closed: otherwise the cart would be stuck.
+    """
+    cart = get_open_cart(session, user.id)
+    if cart is None or cart.restaurant_id != restaurant_id:
+        raise CommerceError("That dish is not in your cart")
+    _lock_open_cart(session, cart.id)
+    item = session.scalar(
+        select(CartItem).where(CartItem.cart_id == cart.id, CartItem.dish_id == dish_id)
+    )
+    if item is None:
+        raise CommerceError("That dish is not in your cart")
+    session.delete(item)
+    session.flush()
+    left = session.scalar(
+        select(func.count()).select_from(CartItem).where(CartItem.cart_id == cart.id)
+    )
+    if left == 0:
+        cart.status = CartStatus.CLEARED  # there are no empty open carts
+    session.commit()
+    return view_cart(session, user)
+
+
 def add_to_cart(
     session: Session, user: User, restaurant_id: str, dish_id: str, quantity: int
 ) -> CartView:
-    if not 1 <= quantity <= MAX_QUANTITY:
-        raise CommerceError(f"Quantity must be between 1 and {MAX_QUANTITY}")
+    """Add `quantity` (1 to 20) of a dish. Quantity 0 removes the dish instead."""
+    if not 0 <= quantity <= MAX_QUANTITY:
+        raise CommerceError(f"Quantity must be between 0 and {MAX_QUANTITY} (0 removes the dish)")
+    if quantity == 0:
+        return remove_from_cart(session, user, restaurant_id, dish_id)
+
     restaurant = session.get(Restaurant, restaurant_id)
     if restaurant is None:
         raise NotFoundError(f"No restaurant with id {restaurant_id}")
@@ -77,7 +118,7 @@ def add_to_cart(
     dish = session.get(Dish, dish_id)
     if dish is None or dish.restaurant_id != restaurant_id:
         raise NotFoundError(f"Dish {dish_id} is not on the menu of restaurant {restaurant_id}")
-    # TODO(Day 2): guardrails. Check the dish against the profile's diet, allergens and budget.
+    # TODO(Day 2, step 2): refuse dishes the profile's diet or allergens rule out.
 
     cart = get_open_cart(session, user.id)
     if cart is None:
@@ -93,17 +134,10 @@ def add_to_cart(
             other = session.get(Restaurant, cart.restaurant_id)
             raise CommerceError(
                 f"Your cart already has items from {other.name} ({other.id}). "
-                "A cart holds one restaurant only."
+                "A cart holds one restaurant only. Remove those items "
+                "(add_to_cart with quantity 0) to switch."
             )
-        # A no-op UPDATE takes SQLite's write lock until we commit, and proves the
-        # cart was not turned into an order since we read it.
-        still_open = session.execute(
-            update(Cart)
-            .where(Cart.id == cart.id, Cart.status == CartStatus.OPEN)
-            .values(status=CartStatus.OPEN)
-        )
-        if still_open.rowcount != 1:
-            raise CommerceError("Your cart was just ordered. Try again.")
+        _lock_open_cart(session, cart.id)
 
     item = session.scalar(
         select(CartItem).where(CartItem.cart_id == cart.id, CartItem.dish_id == dish_id)
