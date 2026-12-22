@@ -1,0 +1,87 @@
+"""The language model behind the Genie. Replace this file to change provider.
+
+Talks to any OpenAI-compatible /chat/completions endpoint that supports tool calling
+(Groq, Gemini's OpenAI-compatible endpoint, ...). The rest of the agent only sees `LLM`.
+"""
+
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Protocol
+
+import httpx
+
+from app import config
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class ToolCall:
+    id: str
+    name: str
+    arguments: str  # JSON text, exactly as the model wrote it
+
+
+@dataclass
+class LLMReply:
+    content: str | None = None
+    tool_calls: list[ToolCall] = field(default_factory=list)
+
+
+class LLMError(Exception):
+    """The model could not be reached or answered badly. The message is safe to log."""
+
+
+class LLM(Protocol):
+    def chat(self, messages: list[dict], tools: list[dict]) -> LLMReply: ...
+
+
+class OpenAICompatibleLLM:
+    def __init__(self, base_url: str, api_key: str, model: str, timeout: float = 60.0):
+        self.base_url = base_url.rstrip("/")
+        self.api_key = api_key
+        self.model = model
+        self.timeout = timeout
+
+    @classmethod
+    def from_env(cls) -> "OpenAICompatibleLLM | None":
+        """None if LLM_BASE_URL, LLM_API_KEY or LLM_MODEL is missing."""
+        base_url, api_key, model = config.llm_base_url(), config.llm_api_key(), config.llm_model()
+        if not (base_url and api_key and model):
+            return None
+        return cls(base_url, api_key, model)
+
+    def chat(self, messages: list[dict], tools: list[dict]) -> LLMReply:
+        body: dict = {"model": self.model, "messages": messages, "temperature": 0.2}
+        if tools:
+            body["tools"] = tools
+        headers = {"Authorization": f"Bearer {self.api_key}"}
+        url = f"{self.base_url}/chat/completions"
+
+        for attempt in (1, 2):
+            try:
+                response = httpx.post(url, json=body, headers=headers, timeout=self.timeout)
+            except httpx.HTTPError as error:
+                raise LLMError(f"Could not reach the language model: {type(error).__name__}") from error
+            if response.status_code in (429, 500, 502, 503) and attempt == 1:
+                time.sleep(2)  # one retry for rate limits and brief outages
+                continue
+            break
+
+        if response.status_code != 200:
+            logger.warning("LLM HTTP %s: %s", response.status_code, response.text[:300])
+            raise LLMError(f"The language model returned HTTP {response.status_code}")
+        try:
+            message = response.json()["choices"][0]["message"]
+            calls = [
+                ToolCall(
+                    id=call.get("id") or f"call_{index}",
+                    name=call["function"]["name"],
+                    arguments=call["function"].get("arguments") or "{}",
+                )
+                for index, call in enumerate(message.get("tool_calls") or [])
+            ]
+        except (KeyError, IndexError, TypeError, ValueError) as error:
+            raise LLMError("The language model sent a reply in an unexpected shape") from error
+        return LLMReply(content=message.get("content"), tool_calls=calls)
