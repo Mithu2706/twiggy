@@ -102,3 +102,25 @@ def redact(text: str, *secrets: str | None) -> str:
     for shape in _KEY_SHAPES:
         text = shape.sub(lambda m: (m.group(1) if m.groups() else "") + "[redacted]", text)
     return text
+
+
+# ---------- what the customer is told ----------
+
+# One fixed sentence per class. Provider text is never shown to the customer: it is logged
+# instead, so it cannot leak a key or confuse someone who only wanted dinner.
+FAILURE_MESSAGES = {
+    ErrorClass.RATE_LIMITED: "The AI service is rate-limited right now. Wait a minute and send again.",
+    ErrorClass.OVERLOADED: "The AI model is busy right now. Try again in a minute, or ask the admin to switch models.",
+    ErrorClass.AUTH: "The AI service key is not accepted. The site owner needs to check the server configuration.",
+    ErrorClass.MODEL_NOT_FOUND: "The configured AI model is not available. The site owner needs to change the model setting.",
+    ErrorClass.BAD_REQUEST: (
+        "The AI service rejected this request. Try starting a new chat; if it keeps happening, "
+        "the site owner can find the reason in the server log."
+    ),
+    ErrorClass.TIMEOUT: "The AI service did not answer in time. Try again in a minute.",
+    ErrorClass.UNKNOWN: "Something went wrong with the AI service.",
+}
+
+
+def failure_message(kind: ErrorClass) -> str:
+    return FAILURE_MESSAGES[kind]

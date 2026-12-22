@@ -26,9 +26,10 @@ from sqlalchemy import select
 from app import db
 from app.agent import rules
 from app.agent.context import cart_for_model
+from app.agent.errors import failure_message, redact
 from app.agent.llm import LLM, LLMError, LLMReply, ToolCall
 from app.agent.tools import TOOLS, ToolOutcome, model_tool_specs, parse_args, run_service, summarize_args
-from app.config import BUDGET_CONFIRM_THRESHOLD
+from app.config import BUDGET_CONFIRM_THRESHOLD, llm_api_key
 from app.models import Dish, Restaurant
 from app.schemas import CartView, OrderPreview
 
@@ -82,6 +83,7 @@ class Turn:
     blocked: bool = False  # too vague: no tools this message
     model_calls: int = 0
     cart_dirty: bool = False  # the cart changed and no preview has run since
+    cart_changed: bool = False  # the cart changed at some point during this message
     auto_previewed: bool = False
     previewed: bool = False
     placed_order_id: int | None = None  # set when this message placed an order
@@ -153,13 +155,13 @@ class Genie:
                 text = yield from self._run(state, turn, [{"role": "user", "content": user_message}])
                 yield {"type": "message", "text": text}
             except LLMError as error:
-                logger.warning("LLM failed: %s", error)
-                text = self._fallback_reply(state, turn)
-                if text:  # the code knows what happened, so say it even without the model
-                    yield {"type": "message", "text": text}
-                else:
-                    state.awaiting_yes = False
-                    yield {"type": "error", "message": "The assistant is unavailable right now. Please try again."}
+                self._log_llm_failure(state, error)
+                text, is_error = self._failure_reply(state, turn, error)
+                if is_error:
+                    yield {"type": "error", "message": text, "reason": error.kind.value}
+                    text = None  # a failed turn leaves nothing behind in the chat history
+                else:  # the customer still got a real answer: an order, or a priced cart to confirm
+                    yield {"type": "message", "text": text, "reason": error.kind.value}
             except Exception:
                 logger.exception("Genie failed")
                 state.awaiting_yes = False
@@ -172,13 +174,39 @@ class Genie:
                 del state.history[:-MAX_HISTORY]
             yield {"type": "done", "cart": self._cart(state).model_dump(mode="json")}
 
-    def _fallback_reply(self, state: ChatState, turn: Turn) -> str | None:
-        """What to tell the customer when the model fails part-way, using only what the code knows."""
+    def _log_llm_failure(self, state: ChatState, error: LLMError) -> None:
+        """The real cause, for whoever reads the server log. The API key is scrubbed."""
+        key = llm_api_key()
+        logger.warning(
+            "LLM failed user=%s class=%s status=%s: %s | provider said: %s",
+            state.user_id, error.kind.value, error.status or "none",
+            redact(str(error), key), redact(error.provider_message, key) or "(nothing)",
+        )
+
+    def _failure_reply(self, state: ChatState, turn: Turn, error: LLMError) -> tuple[str, bool]:
+        """What to tell the customer when the model fails part-way, using only what the code knows.
+        Returns the text and whether it is shown as an error (False: there is a real answer in it)."""
+        reason = failure_message(error.kind)
         if turn.placed_order_id:  # never leave the customer unaware of an order that was placed
-            return f"Your order #{turn.placed_order_id} has been placed. I could not write a longer reply just now."
+            state.awaiting_yes = False
+            return f"Your order #{turn.placed_order_id} has been placed.\n{reason}", False
+
+        text = f"{reason}\n{self._cart_state_line(state, turn)}"
         if state.pending_confirmation_id and not turn.cart_dirty:
-            return "The assistant is slow right now, but your cart is ready.\n" + self._finish(state, turn, "")
-        return None
+            # a priced cart is waiting: show it, so the customer can still say yes
+            return f"{text}\n\n{self._finish(state, turn, '')}", False
+        state.awaiting_yes = False
+        return text, True
+
+    def _cart_state_line(self, state: ChatState, turn: Turn) -> str:
+        """The truth about the cart and orders after a failure. Never says 'unchanged' if it changed."""
+        if not turn.cart_changed:
+            return "Your cart has not changed and no order was placed."
+        cart = self._cart(state)
+        if not cart.items:
+            return "Your cart was changed before the problem and is now empty. No order was placed."
+        items = ", ".join(f"{line.quantity} x {line.name}" for line in cart.items)
+        return f"Your cart was changed before the problem and now has: {items} (Rs {cart.subtotal}). No order was placed."
 
     def _start_turn(self, state: ChatState, message: str) -> Turn:
         turn = Turn()
@@ -303,6 +331,7 @@ class Genie:
         if outcome.ok and name == "add_to_cart":
             # Rule 2: any cart change voids the preview; a new one must be made and shown.
             turn.cart_dirty = True
+            turn.cart_changed = True
             turn.confirmed = False
             self._clear_pending(state)
         elif outcome.ok and name == "preview_order":
