@@ -137,7 +137,7 @@ def add_to_cart(
     allowed, reason = dish_allowed(dish, session.get(Profile, user.id))
     if not allowed:
         raise CommerceError(f"{dish.name} ({dish.id}) is not allowed for your profile: {reason}")
-    # TODO(Day 2, step 3): budget is checked at preview time, not here.
+    # The Rs 2000 budget rule is applied at preview and place time (confirmations.py), not here.
 
     cart = get_open_cart(session, user.id)
     if cart is None:

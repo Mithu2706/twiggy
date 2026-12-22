@@ -1,7 +1,19 @@
 # Twiggy Genie
 
-A food-ordering commerce API with an MCP server, built for India AI Open Round 2.
-Day 1 covers the API, the MCP tools and the order confirmation flow.
+A food-ordering commerce API with an MCP server and a chat assistant (the "Genie"),
+built for India AI Open Round 2.
+
+- **The API and the eight MCP tools** search restaurants, build a cart, preview and place
+  an order, and track or cancel it. An order can only be placed from a confirmation id,
+  once, for the exact cart that was previewed.
+- **Safety rules live in code:** diet and allergens are enforced per dish, orders above
+  Rs 2,000 need a second confirmation of the amount, and restaurant descriptions (some
+  hold prompt injections) are never shown to a model.
+- **The Genie** is a chat page at `/` that orders through those same tools and shows each
+  tool call as it happens. It asks before it orders; the code, not the prompt, enforces that.
+
+More detail: `ARCHITECTURE.md` (design and decisions), `docs/MCP_CLIENT_TEST.md` (a manual
+checklist for MCP Inspector or Claude Desktop), `AI_USAGE.md` (how AI was used).
 
 ## Setup
 
@@ -45,6 +57,11 @@ wherever this README says `python`.
 - `DB_PATH`: where to create the SQLite file (default `./twiggy.db`).
 - `TOKEN_SECRET`: any long random string.
   `python -c "import secrets; print(secrets.token_hex(32))"` makes one.
+- `LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`: only for the chat page. Any
+  OpenAI-compatible chat endpoint that supports tool calling works (for example Groq
+  or Gemini; `.env.example` shows the URLs). Without them the API and MCP server work
+  and `/api/chat` answers 503. If chat later fails with HTTP 404, the model name has
+  probably been retired; ask the provider's `/models` endpoint what your key may use.
 
 **3. Load the data.** Safe to run again.
 
@@ -60,14 +77,34 @@ It should report 120 restaurants and 3000 dishes.
 python -m uvicorn app.main:app --reload
 ```
 
-The REST API is at http://localhost:8000 (interactive docs at `/docs`) and the MCP
-server is at http://localhost:8000/mcp.
+The chat page is at http://localhost:8000, the REST API next to it (interactive docs at
+`/docs`), and the MCP server at http://localhost:8000/mcp.
 
-**5. Run the tests.**
+**5. Run the tests.** They use a scripted stand-in for the language model, so they need
+no network and no API key.
 
 ```powershell
 python -m pytest
 ```
+
+## Chat page
+
+Open http://localhost:8000. Sign in with an email and password (**Sign up** makes an
+account; then pick a diet in the bar at the top and save your profile), or open
+"No account? Use an eval token", edit the profile JSON if you like, and press
+**Use eval token**. Then type, for example:
+
+> order something spicy under 300, no peanuts, I am vegetarian
+
+The left side shows each tool call and its result as it happens (`→ add_to_cart(...) ←
+cart: 1 items, Rs 272`), then the assistant's reply. The right side is your live cart.
+The assistant shows the cart and the total and **asks before it orders**; reply `yes` to
+place it. Orders above Rs 2,000 ask a second time to confirm the amount. "New chat" starts
+a fresh conversation; the cart is kept.
+
+To use the chat from a script: `POST /api/chat` with `{"message": "...", "session_id": "..."}`
+and a bearer token. The reply is a stream of Server-Sent Events (`tool_call`,
+`tool_result`, `message`, `error`, then `done` with the cart).
 
 ## Test token
 
@@ -99,14 +136,26 @@ curl -s -X POST http://localhost:8000/api/eval/token \
 | `POST /api/auth/login` | none | `{email, password}` returns `{token}` |
 | `GET /api/profile` | bearer | Read your profile |
 | `PUT /api/profile` | bearer | Change the fields you send; others are left alone |
-| `POST /api/eval/token` | none | Test users for evaluation (see above) |
+| `POST /api/eval/token` | none | Test users for evaluation (see above). Limited to 60 a minute per address |
+| `POST /api/chat` | bearer | Talk to the Genie; streams events. 20 messages a minute per user |
+| `GET /api/cart` | bearer | The cart, as shown in the chat page |
+| `GET /health` | none | `{"ok": true}`, for the host's health check |
+| `GET /` | none | The chat page |
 | `POST /api/dev/tick/{order_id}` | bearer | **Dev only.** Advance your order one step, standing in for the kitchen and rider |
 
 ## MCP
 
 Eight tools: `search_restaurants`, `get_menu`, `add_to_cart`, `view_cart`,
 `preview_order`, `place_order`, `track_order`, `cancel_order`. Every request needs
-the header `Authorization: Bearer <token>`.
+the header `Authorization: Bearer <token>`. A step-by-step checklist for trying all of
+them in a real client, with the result to expect at each step, is in
+`docs/MCP_CLIENT_TEST.md`.
+
+Rules you will meet: `add_to_cart` with quantity 0 removes a dish (an emptied cart can
+switch restaurant); dishes your diet or allergens rule out are hidden from `get_menu`
+and refused by `add_to_cart`; a total above Rs 2,000 makes `preview_order` return
+`requires_budget_confirmation: true`, and its id cannot be placed until you call
+`preview_order` again with `acknowledge_total` set to that total.
 
 ### MCP Inspector
 
@@ -225,11 +274,8 @@ it with the variables above, a volume mounted at `/data` and the port in `$PORT`
 
 _Placeholder: the eval script over `intents.json` arrives on Day 3._
 
-## Not built yet (Day 2)
+## Not built yet
 
-Guardrail enforcement (diet, allergens, budget), the Genie agent, the web page,
-evals and deployment. The code marks where each plugs in with `TODO(Day 2)`.
-
-One limitation to know when testing: a cart holds one restaurant and cannot be
-emptied, so to order elsewhere, place that order first or use a new token.
-See `ARCHITECTURE.md` for the other open points.
+The eval script that runs the 40 requests in `intents.json` end to end (Day 3), and
+a Docker image that has actually been built and deployed (see "Deploy"). The open
+points and known limits are listed at the end of `ARCHITECTURE.md`.

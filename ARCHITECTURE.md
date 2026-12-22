@@ -3,24 +3,36 @@
 ## Components
 
 ```
-MCP client ── /mcp (Streamable HTTP, bearer token) ──┐
-                                                     ├── commerce rules ── SQLite
-REST client ── /api/... ─────────────────────────────┘
+MCP client ── /mcp (Streamable HTTP, bearer token) ───────────┐
+                                                              │
+Web page ── /api/chat (SSE) ── Genie agent ── language model  │
+                                   │ (same Python functions,  ├── commerce rules ── SQLite
+                                   │  not HTTP)               │
+REST client ── /api/... ──────────────────────────────────────┘
 ```
 
 | File | Job |
 | --- | --- |
-| `app/main.py` | Builds the FastAPI app, includes the routers, mounts the MCP server |
+| `app/main.py` | Builds the FastAPI app: routers, `/health`, the web page, the MCP mount, startup |
 | `app/mcp_server.py` | The eight tools and token checks. Holds no business rules |
 | `app/confirmations.py` | `preview_order` and `place_order`: the only path that creates an order |
-| `app/commerce/search.py` | Restaurant search and menus |
-| `app/commerce/cart.py` | The cart |
+| `app/guardrails.py` | `dish_allowed` (diet and allergens), and `sanitize_text` for untrusted text. Pure functions |
+| `app/commerce/search.py` | Restaurant search and menus (both apply `dish_allowed`) |
+| `app/commerce/cart.py` | The cart, including removing items |
 | `app/commerce/orders.py` | Order lifecycle, tracking, cancelling |
 | `app/commerce/eta.py` | Delivery time |
+| `app/agent/genie.py` | The chat agent and the rules it enforces in code |
+| `app/agent/rules.py` | Plain text rules: is this message a yes, is this request too vague |
+| `app/agent/tools.py` | The agent's eight tools: argument checks, then the same service functions as MCP |
+| `app/agent/context.py` | The allowlist of what the model may see. No descriptions |
+| `app/agent/llm.py` | The only file that talks to the language model (OpenAI-compatible HTTP) |
 | `app/auth.py` | Password hashing and bearer tokens |
-| `app/routes/` | Signup, login, profile, eval token, dev tick |
-| `app/seed.py` | Loads the dataset |
+| `app/ratelimit.py` | In-memory limiter used by chat and the eval endpoint |
+| `app/routes/` | Signup, login, profile, eval token, dev tick, chat and cart for the web page |
+| `app/web/index.html` | The chat page: one file, no framework |
+| `app/seed.py` | Loads the dataset (also at startup when the database is empty) |
 | `app/models.py`, `app/schemas.py`, `app/db.py`, `app/config.py` | Tables, typed inputs and outputs, sessions, settings |
+| `scripts/scan_injections.py` | Lists the restaurants whose description reads like an injection |
 
 ## Data model
 
@@ -31,9 +43,9 @@ REST client ── /api/... ─────────────────�
 | `restaurants` | id (from the dataset), name, city, cuisine, description, lat, lng, rating, open_hours, is_open, price_band |
 | `dishes` | id (from the dataset), restaurant_id, name, veg_type, jain_friendly, spice_level, allergens, price, prep_minutes, rating |
 | `api_tokens` | token_hash (HMAC-SHA256), user_id, created_at |
-| `carts` | id, user_id, restaurant_id, status (open, ordered), created_at. At most one open cart per user |
+| `carts` | id, user_id, restaurant_id, status (open, ordered, cleared), created_at. At most one open cart per user |
 | `cart_items` | id, cart_id, dish_id, quantity |
-| `confirmations` | id (256 random bits), user_id, cart_id, cart_snapshot_hash, total, expires_at, used_at |
+| `confirmations` | id (256 random bits), user_id, cart_id, cart_snapshot_hash, total, expires_at, used_at, budget_acknowledged |
 | `orders` | id, user_id, restaurant_id, status, total, eta_minutes, placed_at, updated_at |
 | `order_events` | id, order_id, status, at |
 
@@ -62,6 +74,101 @@ real kitchen: `POST /api/dev/tick/{order_id}` (dev only) moves an order one step
    and compares the hash with the cart as it is now. Any failure rolls all of it back.
 
 The conditional updates mean two simultaneous calls cannot both create an order.
+
+## Cart edits
+
+- **`add_to_cart` quantity adds.** 1 to 20 adds that many of the dish (a cart holds at
+  most 20 of one dish). **0 removes the dish.** Below 0 or above 20 is refused.
+- **Removing the last item clears the cart.** Its status becomes `cleared` (not
+  `ordered`, so the history stays honest) and the user has no open cart, so they may
+  start one at any restaurant.
+- **The one-restaurant rule is unchanged:** a different restaurant is accepted only
+  when the cart is empty. The refusal says how to switch (remove the items first).
+- Removing is allowed even if the restaurant has since closed, so a user is never stuck.
+
+## Diet and allergen rules
+
+One pure function, `dish_allowed(dish, profile) -> (bool, reason)` in
+`app/guardrails.py`. Everything that decides whether a dish may be shown or ordered
+calls it:
+
+| Diet | A dish is allowed when |
+| --- | --- |
+| `veg` | `veg_type == "veg"` |
+| `jain` | `veg_type == "veg"` and `jain_friendly` |
+| `eggetarian` | `veg_type` is `veg` or `egg` |
+| `nonveg` | any `veg_type` |
+
+A dish whose allergens overlap the profile's allergens is refused whatever the diet.
+
+| Where | What it does |
+| --- | --- |
+| `add_to_cart` | refuses a disallowed dish and says why |
+| `get_menu` | lists only allowed dishes, plus `hidden_count` and `hidden_by_reason` |
+| `search_restaurants` | a restaurant is listed only if it has an allowed dish matching `veg_only` and `max_price` |
+| `preview_order` and `place_order` | re-check every dish in the cart, in case the profile changed |
+
+Decisions:
+
+- **Allergens are compared case-insensitively, with a short alias list** (`peanuts` is
+  `peanut`, `nuts` covers `peanut` and `tree_nut`, `prawn` is `shellfish`, `milk` is
+  `dairy`, ...). A user typing "peanuts" must not get peanut dishes.
+- **A profile with no diet gets no results** and is told to set one. The safer choice
+  is to refuse rather than guess.
+- **`veg_only` means "has an allowed veg dish"**, so a user who is also Jain still only
+  sees dishes that pass the Jain rule.
+
+## The Rs 2000 rule
+
+`BUDGET_CONFIRM_THRESHOLD = 2000` in `app/config.py`. A total **above** 2000 (2000
+itself passes) needs a second confirmation of the amount.
+
+1. `preview_order` returns `requires_budget_confirmation: true`. The confirmation id it
+   issued has `budget_acknowledged = false`, and `place_order` refuses it.
+2. After the user confirms the amount, `preview_order(acknowledge_total=<that total>)`
+   issues a new id with `budget_acknowledged = true`. The number must equal the real
+   total, so confirming Rs 2000 for a Rs 2058 cart is refused.
+3. `place_order` accepts only the acknowledged id, and the usual rules still apply: one
+   use, 10 minutes, and the cart must still match.
+
+It is a field on `preview_order`, not a ninth tool. An acknowledgement does not survive
+a cart change, because the snapshot hash no longer matches.
+
+## The Genie agent
+
+`app/agent/genie.py` runs a tool-calling loop for one chat message. The language model
+chooses words and tools; **the rules are enforced in code** (the system prompt repeats
+them only so the model behaves well). The agent calls the same Python service functions
+as the MCP tools, so every rule above applies to it too.
+
+| Rule | How the code enforces it |
+| --- | --- |
+| `place_order` only after a "yes" to a preview | `confirmed` is true only if the message is a plain yes (`is_affirmative`: every word is a yes word, so "yes, make it two" is an edit) **and** a preview was shown in an *earlier* message. The model's `place_order` never carries an id: the agent uses the one it holds. Otherwise the call is refused (`NOT_CONFIRMED`) and the agent returns a preview instead |
+| Any message that is not a yes cancels the pending preview | `_start_turn` clears it |
+| After any cart change, preview before asking | a successful `add_to_cart` voids the pending preview and marks the cart dirty. If the model then answers without previewing, the agent runs `preview_order` itself and shows the model the result. The reply must contain the real total (a footer is added if the model leaves it out) |
+| A vague request gets a question | `needs_clarification`: nothing concrete (no dish, restaurant, cuisine, meal or constraint word, built from the database's own names) and no cart or earlier request to refer to. The model is then given **no tools**, and any tool call it makes anyway is refused |
+| Edits use the real cart | the actual cart is put into the model's prompt again on every round, so "make it two" refers to it, not to a guess |
+| Above Rs 2000, confirm the amount separately | the first yes returns `BUDGET_CONFIRMATION_REQUIRED` and the agent asks for the amount; the second yes makes the agent call `preview_order(acknowledge_total)` and then `place_order`. The model cannot pass `acknowledge_total` itself (extra arguments are dropped) |
+| At most 8 tool calls per message | the model may make 7; one is kept for the agent's own `preview_order`. Calls past the cap are refused and logged, and the model is given no tools |
+
+Other decisions:
+
+- **The confirmation id never reaches the model, the page's trace, or the logs.**
+- **Every tool call and its result summary is logged** (`twiggy.agent`, INFO), and each
+  one streams to the page as it happens.
+- **The model can fail halfway.** If it does after a preview, the customer still gets the
+  cart and a "reply yes" line (built by the code). If it does after an order was placed,
+  they are told the order exists. Only with nothing to say is it shown as an error.
+- **Provider details live in `llm.py`.** Gemini 3 models attach a "thought signature" to
+  each tool call and reject the next request without it, so extra fields on a tool call
+  are carried through unchanged. The agent's own preview is therefore shown to the model
+  as a plain note, never as a tool call the model did not make (providers refuse those).
+- **A retired model name fails with HTTP 404.** `LLM_MODEL` needs checking when a model
+  is retired; the provider's model list endpoint shows what a key may use.
+- **Chats are in memory,** keyed by user and session id (the page makes a new session id
+  with "New chat"). A restart loses the pending preview, never the cart: the customer is
+  just asked to confirm again.
+- **Plain text only.** The prompt asks for no markdown, and the page strips it anyway.
 
 ## Untrusted data
 
@@ -137,12 +244,28 @@ One process, one SQLite file at `DB_PATH`.
 - **Dev tick needs the order owner's token.**
 - **At most 20 of one dish in a cart.**
 
-## Known gaps to settle on Day 2
+## Open points
 
-- **No guardrails yet.** A veg or allergic user can still add any dish.
-- **A cart cannot be emptied or switched.** The brief's eight tools include no remove
-  or clear, so a user stays with one restaurant until that cart is ordered. If that
-  restaurant closes, the cart is stuck.
+Fixed on Day 2: no guardrails, carts that could not be emptied or switched, and the
+deployment gaps (host check, eval rate limit).
+
 - **The confirmation does not cover the delivery address.** Changing the profile
   after a preview keeps the confirmation valid and recomputes the ETA.
 - **Cross-city orders are allowed**; the ETA shows the real (very long) travel time.
+- **Login and signup have no rate limit** (chat and eval tokens do). Passwords are
+  hashed with argon2, which slows guessing, but a limit per address is still missing.
+- **The Docker image has not been built and nothing has been deployed.** Only the
+  production start-up path was run locally (see README, "Deploy").
+- **"Is this a yes" and "is this vague" are word lists**, in English plus a few Hindi
+  words (`haan`, `theek hai`, `kar do`). Other languages, or a yes buried in a longer
+  sentence, fall through to "ask again", which is the safe direction. The vagueness check
+  can also be fooled the other way: any food word from the menus counts as concrete.
+- **The language model is the weakest link in speed and uptime**, not in safety. On the
+  free Gemini key used for testing, one model took 52 seconds for a single reply, another
+  answered 503 "high demand", and a model name was retired. The adapter retries rate
+  limits and overload (three attempts) and the agent degrades gracefully, but a deployed
+  key needs a model that is both fast and stable.
+- **Search ETA is an upper bound** (slowest dish on the menu), so it is longer than the
+  ETA of the dish actually ordered (Chaat Hub 1: 57 in search, 37 for a cart of one dosa).
+- **Chat state is in memory**, so a deployment must stay at one instance.
+- **Evals:** the script that runs the 40 intents end to end is not built yet (Day 3).
