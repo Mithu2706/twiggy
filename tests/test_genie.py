@@ -2,13 +2,14 @@
 what a confused or manipulated model might do, and check the rules still hold."""
 
 import json
+import logging
 
 import pytest
 from sqlalchemy import func, select
 
 from app.agent import rules
 from app.agent.genie import MAX_TOOL_CALLS, ChatState, Genie, SessionStore
-from app.agent.llm import LLMError, LLMReply
+from app.agent.llm import LLMError, LLMReply, ToolCall
 from app.commerce import cart
 from app.models import Order
 from tests.conftest import OPEN_ID, make_dish
@@ -155,6 +156,34 @@ def test_the_agent_previews_after_a_cart_change_and_asks_before_ordering(session
     assert state.awaiting_yes and state.pending_confirmation_id
     assert "Rs 250" in reply_text(events)
     assert orders(session) == 0  # nothing ordered yet
+
+
+def test_the_models_tool_calls_are_replayed_with_their_provider_extras(session, user, menu, state):
+    signature = {"google": {"thought_signature": "sig-1"}}
+    first = LLMReply(
+        tool_calls=[
+            ToolCall("c1", "add_to_cart", json.dumps({"restaurant_id": OPEN_ID, "dish_id": TIKKA, "quantity": 1}), signature)
+        ]
+    )
+    llm = FakeLLM(first, say("Added."), say("Total Rs 250."))
+
+    chat(llm, state, "order a paneer tikka")
+
+    replayed = [m for m in llm.requests[1][0] if m["role"] == "assistant" and m.get("tool_calls")]
+    assert replayed[0]["tool_calls"][0]["extra_content"] == signature
+
+
+def test_the_agents_own_preview_is_shown_as_a_note_not_a_fabricated_tool_call(session, user, menu, state):
+    _, llm = order_one_tikka(state)
+
+    final_round = llm.requests[2][0]
+    notes = [m for m in final_round if m["role"] == "user" and m["content"].startswith("APP NOTE")]
+    assert len(notes) == 1 and "250" in notes[0]["content"]
+    # Every tool call the model is shown is one the model itself made.
+    ids = [c["id"] for m in final_round if m.get("tool_calls") for c in m["tool_calls"]]
+    assert ids == ["call_add_to_cart"]
+    # And what the note carries is the model view: no confirmation id.
+    assert state.pending_confirmation_id not in notes[0]["content"]
 
 
 def test_the_agent_adds_the_total_if_the_model_forgets_it(session, user, menu, state):
@@ -346,16 +375,49 @@ def test_a_model_that_loops_is_stopped_at_eight_tool_calls(session, user, menu, 
     assert "more steps than I am allowed" in reply_text(events)  # the customer still gets an answer
 
 
-def test_a_model_failure_is_reported_and_nothing_stays_pending(session, user, menu, state):
-    order_one_tikka(state)
+def fail(messages, tools):
+    raise LLMError("down")
 
-    def fail(messages, tools):
-        raise LLMError("down")
+
+def test_a_model_failure_with_nothing_to_show_is_an_error(session, user, menu, state):
+    events = chat(FakeLLM(fail), state, "paneer tikka please")
+
+    assert [e["type"] for e in events] == ["error", "done"]
+    assert "down" not in json.dumps(events)  # the cause is logged, not shown
+    assert state.history == []  # a failed turn is not remembered
+
+
+def test_a_model_failure_after_the_preview_still_shows_the_cart_and_keeps_it_confirmable(session, user, menu, state):
+    """The live failure: the agent previewed, then the model's final answer never arrived."""
+    llm = FakeLLM(call("add_to_cart", restaurant_id=OPEN_ID, dish_id=TIKKA, quantity=1), say("Added."), fail)
+
+    events = chat(llm, state, "order a paneer tikka")
+
+    assert not of_type(events, "error")
+    assert "Rs 250" in reply_text(events) and "Reply 'yes'" in reply_text(events)
+    assert orders(session) == 0 and state.awaiting_yes
+
+    chat(FakeLLM(call("place_order"), say("Placed.")), state, "yes")  # the preview survived the failure
+    assert orders(session) == 1
+
+
+def test_a_model_failure_on_a_yes_places_nothing_and_keeps_the_preview(session, user, menu, state):
+    order_one_tikka(state)
 
     events = chat(FakeLLM(fail), state, "yes")
 
-    assert of_type(events, "error") and not of_type(events, "message")
-    assert orders(session) == 0 and not state.awaiting_yes
+    assert orders(session) == 0 and state.awaiting_yes
+    assert "Reply 'yes'" in reply_text(events)
+
+
+def test_a_model_failure_after_placing_still_tells_the_customer_the_order_exists(session, user, menu, state):
+    order_one_tikka(state)
+
+    events = chat(FakeLLM(call("place_order"), fail), state, "yes")
+
+    assert orders(session) == 1
+    assert "order #1 has been placed" in reply_text(events)
+    assert not of_type(events, "error")
 
 
 def test_bad_tool_arguments_are_refused_without_crashing(session, user, menu, state):
@@ -403,6 +465,35 @@ def test_the_confirmation_id_never_reaches_the_model(session, user, menu, state)
     _, llm = order_one_tikka(state)
 
     assert state.pending_confirmation_id not in llm.everything_sent
+
+
+def test_the_confirmation_id_is_not_shown_in_the_trace_or_written_to_the_log(session, user, menu, state, caplog):
+    order_one_tikka(state)
+    confirmation_id = state.pending_confirmation_id
+    caplog.set_level(logging.INFO, logger="twiggy.agent")
+
+    events = chat(FakeLLM(call("place_order"), say("Placed.")), state, "yes")
+
+    assert confirmation_id not in json.dumps(events)  # what the page shows
+    assert confirmation_id not in caplog.text  # what the server logs
+
+
+def test_every_tool_call_is_logged_with_its_result(session, user, menu, state, caplog):
+    caplog.set_level(logging.INFO, logger="twiggy.agent")
+
+    order_one_tikka(state)
+
+    lines = [r.getMessage() for r in caplog.records if r.name == "twiggy.agent"]
+    assert any("name=add_to_cart" in line and "ok=True" in line and "Rs 250" in line for line in lines)
+    assert any("name=preview_order" in line and "by_agent=True" in line for line in lines)
+
+
+def test_refused_tool_calls_are_logged_too(session, user, menu, state, caplog):
+    caplog.set_level(logging.INFO, logger="twiggy.agent")
+
+    chat(FakeLLM(call("place_order"), say("What would you like?")), state, "yes")
+
+    assert any("name=place_order refused" in r.getMessage() for r in caplog.records)
 
 
 def test_the_session_store_keeps_one_state_per_user_and_session():

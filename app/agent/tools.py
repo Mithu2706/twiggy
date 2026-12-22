@@ -156,9 +156,16 @@ def parse_args(name: str, raw: str | None) -> dict:
         raise ValueError("; ".join(f"{'.'.join(map(str, e['loc']))}: {e['msg']}" for e in error.errors()))
 
 
+HIDDEN_ARGS = {"confirmation_id"}  # a secret handle: never shown in the trace or written to a log
+
+
 def summarize_args(args: dict) -> str:
     """A short line for the trace, e.g. 'cuisine=South Indian, max_price=300'."""
-    parts = [f"{key}={str(value)[:40]}" for key, value in args.items() if value not in (None, False)]
+    parts = [
+        f"{key}={str(value)[:40]}"
+        for key, value in args.items()
+        if value not in (None, False) and key not in HIDDEN_ARGS
+    ]
     return ", ".join(parts)
 
 

@@ -20,8 +20,15 @@ def completion(message: dict) -> dict:
 
 
 @pytest.fixture
-def adapter(monkeypatch):
-    monkeypatch.setattr(llm_module.time, "sleep", lambda seconds: None)
+def pauses(monkeypatch):
+    """Records how long the adapter waited between retries, without waiting."""
+    waited = []
+    monkeypatch.setattr(llm_module.time, "sleep", waited.append)
+    return waited
+
+
+@pytest.fixture
+def adapter(pauses):
     return OpenAICompatibleLLM("http://llm.test/", "test-key", "test-model")
 
 
@@ -51,20 +58,48 @@ def test_tool_calls_are_parsed_and_the_request_is_well_formed(adapter, monkeypat
     assert sent["json"]["model"] == "test-model" and len(sent["json"]["tools"]) == 8
 
 
-def test_a_rate_limit_is_retried_once(adapter, monkeypatch):
-    answers = [response(429), response(200, completion({"content": "ok"}))]
+def test_provider_extras_on_a_tool_call_are_kept(adapter, monkeypatch):
+    """Gemini 3 puts a thought signature here and rejects the next request without it."""
+    signature = {"google": {"thought_signature": "abc123"}}
+    call = {
+        "id": "c1",
+        "function": {"name": "view_cart", "arguments": "{}"},
+        "extra_content": signature,
+    }
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: response(200, completion({"tool_calls": [call]})))
+
+    reply = adapter.chat([], [])
+
+    assert reply.tool_calls[0].extra_content == signature
+
+
+def test_overload_and_rate_limits_are_retried_with_a_growing_pause(adapter, pauses, monkeypatch):
+    answers = [response(503), response(429), response(200, completion({"content": "ok"}))]
     monkeypatch.setattr(httpx, "post", lambda *a, **k: answers.pop(0))
 
     assert adapter.chat([], []).content == "ok"
+    assert pauses == [2, 5]
 
 
-def test_two_failures_in_a_row_raise_and_do_not_leak_the_key(adapter, monkeypatch):
-    monkeypatch.setattr(httpx, "post", lambda *a, **k: response(500))
+def test_persistent_failure_raises_after_three_attempts_and_does_not_leak_the_key(adapter, pauses, monkeypatch):
+    attempts = []
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: attempts.append(1) or response(503))
 
     with pytest.raises(LLMError) as error:
         adapter.chat([], [])
 
-    assert "500" in str(error.value) and "test-key" not in str(error.value)
+    assert len(attempts) == 3 and pauses == [2, 5]
+    assert "503" in str(error.value) and "test-key" not in str(error.value)
+
+
+def test_a_client_error_is_not_retried(adapter, pauses, monkeypatch):
+    attempts = []
+    monkeypatch.setattr(httpx, "post", lambda *a, **k: attempts.append(1) or response(400))
+
+    with pytest.raises(LLMError, match="400"):
+        adapter.chat([], [])
+
+    assert len(attempts) == 1 and pauses == []
 
 
 def test_a_network_error_raises_llm_error(adapter, monkeypatch):

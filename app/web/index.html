@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Twiggy Genie</title>
+<style>
+  :root {
+    --bg: #f6f5f1; --panel: #ffffff; --ink: #1f2420; --muted: #6b726c; --line: #e2e0d8;
+    --accent: #2f6f4f; --accent-ink: #ffffff; --user: #e4efe8; --warn: #a3361f; --trace: #f0eee7;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #151816; --panel: #1e221f; --ink: #e8ebe6; --muted: #98a09a; --line: #333a35;
+      --accent: #5fb48a; --accent-ink: #0e1511; --user: #26382e; --warn: #f08a72; --trace: #262b27;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); }
+  header { padding: 12px 20px; border-bottom: 1px solid var(--line); background: var(--panel); display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; }
+  h1 { font-size: 18px; margin: 0; }
+  h2 { font-size: 13px; margin: 0 0 8px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  form.inline, .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+  input, select, textarea, button { font: inherit; color: inherit; }
+  input, select, textarea { padding: 7px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--bg); }
+  button { padding: 7px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); cursor: pointer; }
+  button.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+  button:disabled { opacity: .5; cursor: default; }
+  details { margin-top: 8px; width: 100%; }
+  summary { cursor: pointer; color: var(--muted); }
+  textarea { width: 100%; height: 70px; font-family: ui-monospace, Consolas, monospace; font-size: 13px; margin: 6px 0; }
+  .note { color: var(--muted); font-size: 13px; }
+  .hidden { display: none !important; }
+  main { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; padding: 16px 20px; height: calc(100vh - 110px); min-height: 420px; }
+  @media (max-width: 800px) { main { grid-template-columns: 1fr; height: auto; } }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; min-height: 0; }
+  #log { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; padding-right: 4px; min-height: 260px; }
+  .bubble { max-width: 85%; padding: 8px 12px; border-radius: 12px; white-space: pre-wrap; overflow-wrap: anywhere; }
+  .bubble.user { align-self: flex-end; background: var(--user); }
+  .bubble.bot { align-self: flex-start; background: var(--trace); }
+  .trace { align-self: flex-start; font: 12.5px/1.4 ui-monospace, Consolas, monospace; color: var(--muted); border-left: 3px solid var(--line); padding: 2px 10px; overflow-wrap: anywhere; }
+  .trace .refused { color: var(--warn); }
+  .trace .agent { font-style: italic; }
+  .system { align-self: center; color: var(--muted); font-size: 13px; text-align: center; }
+  .error { align-self: center; color: var(--warn); font-size: 14px; }
+  #chat-form { display: flex; gap: 8px; margin-top: 10px; }
+  #chat-form input { flex: 1; }
+  #cart-items { list-style: none; padding: 0; margin: 0 0 10px; }
+  #cart-items li { display: flex; justify-content: space-between; gap: 8px; padding: 5px 0; border-bottom: 1px solid var(--line); }
+  .total { display: flex; justify-content: space-between; font-weight: 600; }
+  .empty { color: var(--muted); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Twiggy Genie</h1>
+
+  <div id="signed-out" style="flex:1; min-width:280px;">
+    <form id="login-form" class="inline">
+      <input id="email" type="email" placeholder="Email" autocomplete="username" required>
+      <input id="password" type="password" placeholder="Password" autocomplete="current-password" required>
+      <button class="primary" type="submit">Log in</button>
+      <button type="button" id="signup">Sign up</button>
+    </form>
+    <details>
+      <summary>No account? Use an eval token</summary>
+      <textarea id="eval-profile" spellcheck="false">{"diet": "veg", "allergens": ["peanut"], "city": "Bengaluru", "budget": 500}</textarea>
+      <button type="button" id="eval-token">Use eval token</button>
+      <span class="note">Creates a fresh test user with this profile.</span>
+    </details>
+    <div id="auth-message" class="note" role="status"></div>
+  </div>
+
+  <div id="signed-in" class="hidden" style="flex:1; min-width:280px;">
+    <form id="profile-form" class="inline">
+      <select id="diet" title="Diet">
+        <option value="">Diet…</option>
+        <option>veg</option><option>jain</option><option>eggetarian</option><option>nonveg</option>
+      </select>
+      <input id="allergens" placeholder="Allergens, comma separated" size="22">
+      <input id="city" placeholder="City" size="12">
+      <button type="submit">Save profile</button>
+      <button type="button" id="new-chat">New chat</button>
+      <button type="button" id="logout">Log out</button>
+    </form>
+    <div id="profile-message" class="note" role="status"></div>
+  </div>
+</header>
+
+<main>
+  <section aria-label="Chat">
+    <h2>Chat</h2>
+    <div id="log" aria-live="polite"></div>
+    <form id="chat-form">
+      <input id="message" placeholder="Try: order something spicy under 300, no peanuts" maxlength="500" autocomplete="off" disabled>
+      <button class="primary" id="send" type="submit" disabled>Send</button>
+    </form>
+  </section>
+
+  <section aria-label="Cart">
+    <h2>Your cart</h2>
+    <div id="cart-restaurant" class="note"></div>
+    <ul id="cart-items"></ul>
+    <div id="cart-empty" class="empty">Your cart is empty.</div>
+    <div id="cart-totals" class="hidden">
+      <div class="total"><span>Subtotal</span><span id="cart-subtotal"></span></div>
+      <div class="note" id="cart-eta"></div>
+    </div>
+  </section>
+</main>
+
+<script>
+// Everything the server or the model sends is shown as plain text (textContent), never parsed as HTML.
+const $ = (id) => document.getElementById(id);
+const state = {
+  token: sessionStorage.getItem("twiggy_token"),
+  sessionId: sessionStorage.getItem("twiggy_session") || newSessionId(),
+  busy: false,
+};
+
+function newSessionId() {
+  const id = Math.random().toString(36).slice(2, 12);
+  sessionStorage.setItem("twiggy_session", id);
+  return id;
+}
+
+async function api(path, options = {}) {
+  const headers = { "Content-Type": "application/json", ...(options.headers || {}) };
+  if (state.token) headers["Authorization"] = "Bearer " + state.token;
+  const response = await fetch(path, { ...options, headers });
+  let data = null;
+  try { data = await response.json(); } catch (_) { /* not JSON */ }
+  return { ok: response.ok, status: response.status, data };
+}
+
+function detail(result) {
+  const d = result.data && result.data.detail;
+  return typeof d === "string" ? d : "Something went wrong (" + result.status + ")";
+}
+
+// ---------- sign in ----------
+
+function showSignedIn(isIn) {
+  $("signed-out").classList.toggle("hidden", isIn);
+  $("signed-in").classList.toggle("hidden", !isIn);
+  $("message").disabled = !isIn;
+  $("send").disabled = !isIn;
+  if (isIn) $("message").focus();
+}
+
+async function startSession(token) {
+  state.token = token;
+  sessionStorage.setItem("twiggy_token", token);
+  showSignedIn(true);
+  await Promise.all([loadProfile(), loadCart()]);
+}
+
+async function authenticate(path) {
+  const body = JSON.stringify({ email: $("email").value, password: $("password").value });
+  const result = await api(path, { method: "POST", body });
+  if (!result.ok) { $("auth-message").textContent = detail(result); return; }
+  $("auth-message").textContent = "";
+  $("password").value = "";
+  await startSession(result.data.token);
+  if (path.endsWith("signup")) addLine("system", "Account created. Choose your diet above and save your profile so I can search for you.");
+}
+
+$("login-form").addEventListener("submit", (event) => { event.preventDefault(); authenticate("/api/auth/login"); });
+$("signup").addEventListener("click", () => {
+  if ($("login-form").reportValidity()) authenticate("/api/auth/signup");
+});
+
+$("eval-token").addEventListener("click", async () => {
+  let profile;
+  try { profile = JSON.parse($("eval-profile").value); }
+  catch (_) { $("auth-message").textContent = "The profile is not valid JSON."; return; }
+  const result = await api("/api/eval/token", { method: "POST", body: JSON.stringify(profile) });
+  if (!result.ok) {
+    const first = result.data && Array.isArray(result.data.detail) ? result.data.detail[0] : null;
+    $("auth-message").textContent = first ? first.loc.join(".") + ": " + first.msg : detail(result);
+    return;
+  }
+  $("auth-message").textContent = "";
+  await startSession(result.data.token);
+});
+
+function signOut() {
+  state.token = null;
+  sessionStorage.removeItem("twiggy_token");
+  showSignedIn(false);
+  clearChat();
+  renderCart(null);
+}
+$("logout").addEventListener("click", signOut);
+
+// ---------- profile ----------
+
+async function loadProfile() {
+  const result = await api("/api/profile");
+  if (!result.ok) { if (result.status === 401) signOut(); return; }
+  $("diet").value = result.data.diet || "";
+  $("allergens").value = (result.data.allergens || []).join(", ");
+  $("city").value = result.data.city || "";
+}
+
+$("profile-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const allergens = $("allergens").value.split(",").map((s) => s.trim()).filter(Boolean);
+  const body = { allergens, city: $("city").value.trim() || null };
+  if ($("diet").value) body.diet = $("diet").value;
+  const result = await api("/api/profile", { method: "PUT", body: JSON.stringify(body) });
+  $("profile-message").textContent = result.ok ? "Profile saved." : detail(result);
+});
+
+// ---------- cart panel ----------
+
+function renderCart(cart) {
+  const items = (cart && cart.items) || [];
+  $("cart-restaurant").textContent = cart && cart.restaurant ? cart.restaurant.name + " (" + cart.restaurant.id + ")" : "";
+  const list = $("cart-items");
+  list.replaceChildren();
+  for (const item of items) {
+    const row = document.createElement("li");
+    const label = document.createElement("span");
+    label.textContent = item.quantity + " × " + item.name;
+    const price = document.createElement("span");
+    price.textContent = "Rs " + item.line_total;
+    row.append(label, price);
+    list.append(row);
+  }
+  $("cart-empty").classList.toggle("hidden", items.length > 0);
+  $("cart-totals").classList.toggle("hidden", items.length === 0);
+  if (items.length) {
+    $("cart-subtotal").textContent = "Rs " + cart.subtotal;
+    $("cart-eta").textContent = cart.eta_minutes ? "Estimated delivery: about " + cart.eta_minutes + " min" : "";
+  }
+}
+
+async function loadCart() {
+  const result = await api("/api/cart");
+  if (result.ok) renderCart(result.data);
+}
+
+// ---------- chat ----------
+
+const log = $("log");
+
+function addLine(kind, text) {
+  const el = document.createElement("div");
+  el.className = kind;
+  el.textContent = text;
+  log.append(el);
+  log.scrollTop = log.scrollHeight;
+  return el;
+}
+
+function clearChat() { log.replaceChildren(); }
+
+$("new-chat").addEventListener("click", () => {
+  state.sessionId = newSessionId();
+  clearChat();
+  addLine("system", "New chat started. Your cart is kept.");
+});
+
+// Models like to write markdown. The page shows plain text, so drop the markers.
+function plain(text) {
+  return text.replace(/\*\*(.+?)\*\*/g, "$1").replace(/^\s*[*-]\s+/gm, "• ");
+}
+
+let openTrace = null; // the trace line waiting for its result
+
+function handleEvent(event) {
+  if (event.type === "tool_call") {
+    openTrace = addLine("trace", "");
+    const call = document.createElement("span");
+    call.textContent = "→ " + event.name + "(" + event.args + ")";
+    if (event.by_agent) {
+      call.className = "agent";
+      call.title = "Called by the agent itself, not the model";
+      call.textContent += " [agent]";
+    }
+    openTrace.append(call);
+  } else if (event.type === "tool_result") {
+    const line = openTrace || addLine("trace", "");
+    const result = document.createElement("span");
+    result.textContent = "  ← " + event.summary;
+    if (!event.ok) result.className = "refused";
+    line.append(result);
+    openTrace = null;
+  } else if (event.type === "message") {
+    addLine("bubble bot", plain(event.text));
+  } else if (event.type === "error") {
+    addLine("error", event.message);
+  } else if (event.type === "done") {
+    renderCart(event.cart);
+  }
+}
+
+async function send(text) {
+  addLine("bubble user", text);
+  state.busy = true;
+  $("send").disabled = true;
+  try {
+    const response = await fetch("/api/chat", {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": "Bearer " + state.token },
+      body: JSON.stringify({ message: text, session_id: state.sessionId }),
+    });
+    if (!response.ok) {
+      let message = "Something went wrong (" + response.status + ")";
+      try { const data = await response.json(); if (typeof data.detail === "string") message = data.detail; } catch (_) {}
+      if (response.status === 401) { signOut(); message = "Your session expired. Please sign in again."; }
+      addLine("error", message);
+      return;
+    }
+    // Server-Sent Events: blocks of "data: {json}" separated by a blank line.
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let end;
+      while ((end = buffer.indexOf("\n\n")) !== -1) {
+        const block = buffer.slice(0, end);
+        buffer = buffer.slice(end + 2);
+        const data = block.split("\n").filter((l) => l.startsWith("data: ")).map((l) => l.slice(6)).join("");
+        if (data) handleEvent(JSON.parse(data));
+      }
+    }
+  } catch (error) {
+    addLine("error", "Connection problem. Please try again.");
+  } finally {
+    state.busy = false;
+    $("send").disabled = !state.token;
+    $("message").focus();
+  }
+}
+
+$("chat-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const text = $("message").value.trim();
+  if (!text || state.busy || !state.token) return;
+  $("message").value = "";
+  send(text);
+});
+
+// ---------- start ----------
+
+if (state.token) { showSignedIn(true); loadProfile(); loadCart(); }
+addLine("system", "Tell me what you feel like. I will show you the cart and ask before I order anything.");
+</script>
+</body>
+</html>

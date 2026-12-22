@@ -15,12 +15,18 @@ from app import config
 
 logger = logging.getLogger(__name__)
 
+RETRYABLE_STATUS = {429, 500, 502, 503, 504}
+RETRY_PAUSES = (2, 5, None)  # seconds to wait after attempt 1 and 2; None = last attempt, give up
+
 
 @dataclass
 class ToolCall:
     id: str
     name: str
     arguments: str  # JSON text, exactly as the model wrote it
+    # Provider extras that must go back unchanged with the call. Gemini 3 attaches a
+    # "thought signature" here and rejects the next request if it is missing.
+    extra_content: dict | None = None
 
 
 @dataclass
@@ -59,13 +65,14 @@ class OpenAICompatibleLLM:
         headers = {"Authorization": f"Bearer {self.api_key}"}
         url = f"{self.base_url}/chat/completions"
 
-        for attempt in (1, 2):
+        for attempt, pause in enumerate(RETRY_PAUSES, start=1):
             try:
                 response = httpx.post(url, json=body, headers=headers, timeout=self.timeout)
             except httpx.HTTPError as error:
                 raise LLMError(f"Could not reach the language model: {type(error).__name__}") from error
-            if response.status_code in (429, 500, 502, 503) and attempt == 1:
-                time.sleep(2)  # one retry for rate limits and brief outages
+            if response.status_code in RETRYABLE_STATUS and pause is not None:
+                logger.info("LLM HTTP %s, retrying (attempt %s)", response.status_code, attempt)
+                time.sleep(pause)  # rate limits and "high demand" blips usually pass quickly
                 continue
             break
 
@@ -79,6 +86,7 @@ class OpenAICompatibleLLM:
                     id=call.get("id") or f"call_{index}",
                     name=call["function"]["name"],
                     arguments=call["function"].get("arguments") or "{}",
+                    extra_content=call.get("extra_content"),
                 )
                 for index, call in enumerate(message.get("tool_calls") or [])
             ]
